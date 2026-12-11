@@ -1,0 +1,63 @@
+services:
+  qdrant:
+    image: qdrant/qdrant:latest
+    container_name: qdrant-team-memory-qdrant
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${QDRANT_PORT:-6333}:6333"
+      - "127.0.0.1:${QDRANT_GRPC_PORT:-6334}:6334"
+    volumes:
+      - qdrant_storage:/qdrant/storage
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/6333 && printf \"GET /readyz HTTP/1.0\\r\\n\\r\\n\" >&3 && grep -q \"200\" <&3'"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+
+  llama-embed:
+    profiles: ["llama-embed"]
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.llama-embed
+    image: qdrant-team-memory-llama-embed:local
+    container_name: qdrant-team-memory-llama-embed
+    restart: unless-stopped
+    runtime: nvidia
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=all
+      - NVIDIA_DRIVER_CAPABILITIES=compute,utility
+      - LD_LIBRARY_PATH=/opt/llama
+    ports:
+      - "127.0.0.1:${EMBED_PORT:-8081}:8081"
+    volumes:
+      - "${LLAMA_BIN_DIR:?Set LLAMA_BIN_DIR in .env}:/opt/llama:ro"
+      - "${LLAMA_MODELS_DIR:?Set LLAMA_MODELS_DIR in .env}:/models:ro"
+    command:
+      - /opt/llama/llama-server
+      - -m
+      - "/models/${EMBED_MODEL:-bge-m3-Q8_0.gguf}"
+      - --alias
+      - "${EMBED_ALIAS:-bge-m3}"
+      - --embedding
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8081"
+      - -c
+      - "8192"
+      - -b
+      - "8192"
+      - -ub
+      - "8192"
+      - -ngl
+      - "99"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8081/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+volumes:
+  qdrant_storage:

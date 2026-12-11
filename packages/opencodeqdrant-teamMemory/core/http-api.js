@@ -1,0 +1,314 @@
+import {
+  addPolicyRule,
+  getConfigPath,
+  isPathAllowed,
+  loadConfig,
+  readPolicyState,
+  removePolicyRule,
+  saveConfig,
+  writePolicyRaw,
+} from "./config.js";
+import { renderConfigUiHtml } from "./config-ui-html.js";
+import { unloadOllama } from "./embedder.js";
+import {
+  deleteMemory,
+  getHealth,
+  indexRepo,
+  listMemories,
+  listRepos,
+  pruneHandoffs,
+  purgeRepo,
+  saveMemory,
+  searchMemory,
+  testQdrantConnection,
+} from "./store.js";
+import { clearTelemetry, readTelemetry } from "./telemetry.js";
+
+const MAX_BODY_BYTES = 1024 * 1024;
+const MASKED_SECRET = "***";
+const MUTATING_METHODS = new Set(["POST", "PUT", "DELETE", "PATCH"]);
+
+function maskConfigForClient(cfg) {
+  return {
+    ...cfg,
+    qdrantApiKey: cfg.qdrantApiKey ? MASKED_SECRET : "",
+    openaiApiKey: cfg.openaiApiKey ? MASKED_SECRET : "",
+    hasQdrantApiKey: Boolean(cfg.qdrantApiKey),
+    hasOpenaiApiKey: Boolean(cfg.openaiApiKey),
+  };
+}
+
+function isLocalHostHeader(host) {
+  if (!host) return true;
+  return /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(String(host).trim());
+}
+
+function isAllowedOrigin(origin, hostHeader) {
+  if (!origin) return true;
+  try {
+    const o = new URL(origin);
+    if (o.hostname === "localhost" || o.hostname === "127.0.0.1" || o.hostname === "::1" || o.hostname === "[::1]") {
+      return true;
+    }
+    if (hostHeader) {
+      const reqHost = String(hostHeader).trim().replace(/:\d+$/, "").toLowerCase();
+      if (reqHost && o.hostname.toLowerCase() === reqHost) return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function parsePositiveIntParam(raw, fallback, max) {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return fallback;
+  return Math.min(Math.trunc(n), max);
+}
+
+function sendJson(res, status, payload) {
+  res.writeHead(status, {
+    "content-type": "application/json; charset=utf-8",
+    "cache-control": "no-store",
+  });
+  res.end(JSON.stringify(payload));
+}
+
+async function readJsonBody(req) {
+  let total = 0;
+  const chunks = [];
+  for await (const chunk of req) {
+    total += chunk.length;
+    if (total > MAX_BODY_BYTES) {
+      throw Object.assign(new Error("Request body too large"), { statusCode: 413 });
+    }
+    chunks.push(chunk);
+  }
+  const raw = Buffer.concat(chunks).toString("utf8").trim();
+  if (!raw) return {};
+  return JSON.parse(raw);
+}
+
+export function createApiHandler(options = {}) {
+  const {
+    apiPrefix = "/api",
+    uiTitle = "agyqdrant-teamMemory",
+    serveHtmlAtRoot = false,
+    requireLocalHost = serveHtmlAtRoot,
+    extraOverview = null,
+    extraRoutes = null,
+  } = options;
+
+  return async function apiHandler(req, res) {
+    const parsed = new URL(req.url ?? "/", "http://localhost");
+    const method = String(req.method ?? "GET").toUpperCase();
+    const hostHeader = req.headers?.host || "";
+
+    if (requireLocalHost && hostHeader && !isLocalHostHeader(hostHeader)) {
+      return sendJson(res, 403, { error: "Forbidden host header" });
+    }
+    if (MUTATING_METHODS.has(method) && req.headers?.origin && !isAllowedOrigin(req.headers.origin, hostHeader)) {
+      return sendJson(res, 403, { error: "Forbidden cross-origin request" });
+    }
+
+    if (serveHtmlAtRoot && (parsed.pathname === "/" || parsed.pathname === "/index.html") && method === "GET") {
+      res.writeHead(200, {
+        "content-type": "text/html; charset=utf-8",
+        "cache-control": "no-store",
+      });
+      res.end(renderConfigUiHtml(uiTitle));
+      return;
+    }
+
+    const markerAt = parsed.pathname.indexOf(apiPrefix);
+    const routePath =
+      (markerAt >= 0 ? parsed.pathname.slice(markerAt + apiPrefix.length) : parsed.pathname).replace(
+        /\/+$/,
+        ""
+      ) || "/";
+
+    try {
+      if (typeof extraRoutes === "function") {
+        const handled = await extraRoutes(routePath, method, req, res, parsed, sendJson, readJsonBody);
+        if (handled) return;
+      }
+
+      const cfg = loadConfig();
+
+      if (routePath === "/overview" && method === "GET") {
+        const [health, repos] = await Promise.all([
+          getHealth(cfg),
+          listRepos(cfg).catch(() => []),
+        ]);
+        const policy = readPolicyState();
+        const telemetry = readTelemetry({ limit: 50 });
+        const extra = typeof extraOverview === "function" ? await extraOverview(cfg) : {};
+        return sendJson(res, 200, {
+          configPath: getConfigPath(),
+          config: maskConfigForClient(cfg),
+          health,
+          repos,
+          policy,
+          telemetrySummary: telemetry.summary,
+          telemetrySessions: telemetry.sessions,
+          ...extra,
+        });
+      }
+
+      if (routePath === "/telemetry" && method === "GET") {
+        const sid = parsed.searchParams.get("session_id") || "";
+        const lim = parsePositiveIntParam(parsed.searchParams.get("limit"), 300, 500);
+        return sendJson(res, 200, readTelemetry({ sessionId: sid, limit: lim }));
+      }
+
+      if (routePath === "/telemetry/clear" && method === "POST") {
+        return sendJson(res, 200, clearTelemetry());
+      }
+
+      if (routePath === "/config" && method === "GET") {
+        return sendJson(res, 200, { configPath: getConfigPath(), config: maskConfigForClient(cfg) });
+      }
+
+      if (routePath === "/config" && method === "PUT") {
+        const body = await readJsonBody(req);
+        const patch = { ...(body && typeof body === "object" ? body : {}) };
+        if (patch.qdrantApiKey === MASKED_SECRET) delete patch.qdrantApiKey;
+        if (patch.openaiApiKey === MASKED_SECRET) delete patch.openaiApiKey;
+        delete patch.hasQdrantApiKey;
+        delete patch.hasOpenaiApiKey;
+        const saved = saveConfig(patch);
+        return sendJson(res, 200, { configPath: getConfigPath(), config: maskConfigForClient(saved) });
+      }
+
+      if (routePath === "/test-qdrant" && method === "POST") {
+        const body = await readJsonBody(req);
+        const keyToTest = body.qdrantApiKey === MASKED_SECRET ? cfg.qdrantApiKey : body.qdrantApiKey;
+        const result = await testQdrantConnection(body.qdrantUrl, keyToTest);
+        return sendJson(res, 200, result);
+      }
+
+      if (routePath === "/policy" && method === "GET") {
+        return sendJson(res, 200, readPolicyState());
+      }
+
+      if (routePath === "/policy" && method === "PUT") {
+        const body = await readJsonBody(req);
+        return sendJson(res, 200, writePolicyRaw(body.raw ?? ""));
+      }
+
+      if (routePath === "/policy/rule" && method === "POST") {
+        const body = await readJsonBody(req);
+        return sendJson(res, 200, addPolicyRule(body.path, Boolean(body.exclude)));
+      }
+
+      if (routePath === "/policy/remove" && method === "POST") {
+        const body = await readJsonBody(req);
+        return sendJson(res, 200, removePolicyRule(body.entry));
+      }
+
+      if (routePath === "/policy/check" && method === "POST") {
+        const body = await readJsonBody(req);
+        const check = isPathAllowed(body.path);
+        return sendJson(res, 200, { path: body.path, ...check });
+      }
+
+      if (routePath === "/repos/index" && method === "POST") {
+        const body = await readJsonBody(req);
+        if (!body.repo_path) return sendJson(res, 400, { error: "repo_path is required" });
+        const resIdx = await indexRepo(body.repo_path, cfg);
+        if (resIdx?.unavailable) {
+          const code = resIdx.status >= 400 && resIdx.status < 500 ? resIdx.status : 503;
+          return sendJson(res, code, { error: resIdx.detail || resIdx.message, ...resIdx });
+        }
+        return sendJson(res, 200, resIdx);
+      }
+
+      if (routePath === "/repos/purge" && method === "POST") {
+        const body = await readJsonBody(req);
+        return sendJson(
+          res,
+          200,
+          await purgeRepo(
+            {
+              repoId: body.repo_id,
+              repoPath: body.repo_path,
+              keepMemories: Boolean(body.keep_memories),
+            },
+            cfg
+          )
+        );
+      }
+
+      if (routePath === "/memories" && method === "GET") {
+        const rid = parsed.searchParams.get("repo_id") || "";
+        const limit = parsePositiveIntParam(parsed.searchParams.get("limit"), 200, 2000);
+        const items = await listMemories(rid, limit, cfg);
+        return sendJson(res, 200, { memories: items });
+      }
+
+      if (routePath === "/memories" && method === "POST") {
+        const body = await readJsonBody(req);
+        const resSave = await saveMemory(
+          {
+            repoPath: body.repo_path,
+            content: body.content,
+            kind: body.kind,
+            branch: body.branch,
+            supersedesId: body.supersedes_id,
+          },
+          cfg
+        );
+        if (resSave?.unavailable) {
+          const code = resSave.status >= 400 && resSave.status < 500 ? resSave.status : 503;
+          return sendJson(res, code, { error: resSave.detail || resSave.message, ...resSave });
+        }
+        return sendJson(res, 200, resSave);
+      }
+
+      if (routePath === "/memories/search" && method === "POST") {
+        const body = await readJsonBody(req);
+        const resSearch = await searchMemory(
+          {
+            repoPath: body.repo_path,
+            query: body.query,
+            kind: body.kind,
+            topK: body.top_k,
+          },
+          cfg
+        );
+        if (resSearch?.unavailable) {
+          const code = resSearch.status >= 400 && resSearch.status < 500 ? resSearch.status : 503;
+          return sendJson(res, code, { error: resSearch.detail || resSearch.message, ...resSearch });
+        }
+        return sendJson(res, 200, resSearch);
+      }
+
+      if (routePath === "/memories/prune-handoffs" && method === "POST") {
+        const body = await readJsonBody(req);
+        return sendJson(res, 200, await pruneHandoffs(body.repo_id, body.keep ?? 3, cfg));
+      }
+
+      if (method === "DELETE" && routePath.startsWith("/memories/")) {
+        let id = "";
+        try {
+          id = decodeURIComponent(routePath.slice("/memories/".length));
+        } catch {
+          return sendJson(res, 400, { error: "Malformed memory ID encoding" });
+        }
+        const resDel = await deleteMemory(id, cfg);
+        if (resDel.status === "not_found") return sendJson(res, 404, { error: "Memory not found" });
+        if (resDel.status === "ambiguous") return sendJson(res, 409, { error: "Ambiguous ID prefix" });
+        return sendJson(res, 200, { deleted: resDel.matches[0] });
+      }
+
+      if (routePath === "/ollama/unload" && method === "POST") {
+        return sendJson(res, 200, await unloadOllama(cfg));
+      }
+
+      return sendJson(res, 404, { error: `Unknown route: ${method} ${routePath}` });
+    } catch (err) {
+      const code = err?.statusCode || (err instanceof SyntaxError ? 400 : 500);
+      return sendJson(res, code, { error: String(err?.message || err || "Internal error") });
+    }
+  };
+}

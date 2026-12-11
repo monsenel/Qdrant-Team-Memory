@@ -1,0 +1,1122 @@
+import { execFileSync } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+
+import { buildFileSkeleton, chunkFile, extractSymbolSlice } from "./chunker.js";
+import { expandUser, getCacheDir, isPathAllowed, loadConfig } from "./config.js";
+import { checkEmbedderHealth, embedBatch } from "./embedder.js";
+import {
+  deleteByFilter,
+  deletePointsByIds,
+  ensureCollection,
+  facetRepoCounts,
+  getPointsByIds,
+  qdrantHealth,
+  scrollPoints,
+  searchPoints,
+  setPayload,
+  upsertPoints,
+} from "./qdrant.js";
+import { recordEvent } from "./telemetry.js";
+
+const VALID_KINDS = new Set(["decision", "rejected_approach", "gotcha", "handoff", "architecture"]);
+const MAX_FILE_BYTES = 200_000;
+const MAX_SYMBOL_FILE_BYTES = 2 * 1024 * 1024;
+const MAX_MEMORY_SCROLL = 5000;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const MAX_REPO_MAP_CHARS = 5000;
+const MAX_BRIEF_CHARS = 1800;
+const IGNORE_DIRS = new Set([
+  ".git",
+  "node_modules",
+  "dist",
+  "build",
+  ".next",
+  ".nuxt",
+  "target",
+  ".venv",
+  "venv",
+  "__pycache__",
+  ".pytest_cache",
+  ".mypy_cache",
+  ".ruff_cache",
+  "coverage",
+  ".cache",
+  "vendor",
+  ".idea",
+  ".vscode",
+]);
+
+const NAMESPACE_URL_BYTES = Buffer.from("6ba7b8119dad11d180b400c04fd430c8", "hex");
+
+function uuidv5Url(name) {
+  const hash = crypto.createHash("sha1").update(NAMESPACE_URL_BYTES).update(name, "utf8").digest();
+  const bytes = Buffer.from(hash.subarray(0, 16));
+  bytes[6] = (bytes[6] & 0x0f) | 0x50;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = bytes.toString("hex");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+function unavailable(err, extra = {}) {
+  const detail = String(err?.message || err || "unavailable").slice(0, 200);
+  const status = Number(err?.status || 0);
+  let message =
+    "Qdrant or embedding backend is unreachable; continuing offline without memory/search.";
+  if (err?.isQdrantHttpError && status >= 400 && status < 500) {
+    if (status === 401 || status === 403) {
+      message = `Qdrant authentication failed (HTTP ${status}); check qdrantApiKey.`;
+    } else if (/dim|vector|size/i.test(detail)) {
+      message = `Qdrant vector dimension mismatch (HTTP ${status}); verify embedDim matches the existing collection.`;
+    } else {
+      message = `Qdrant rejected the request (HTTP ${status}).`;
+    }
+  }
+  const out = {
+    unavailable: true,
+    message,
+    detail,
+    ...extra,
+  };
+  if (status) out.status = status;
+  return out;
+}
+
+function runGit(repoDir, args) {
+  try {
+    return execFileSync("git", ["-C", repoDir, ...args], {
+      encoding: "utf8",
+      timeout: 5000,
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+  } catch {
+    return null;
+  }
+}
+
+export function resolveRepoRoot(inputPath) {
+  const raw = expandUser(String(inputPath || "").trim());
+  if (!raw) return process.cwd();
+  let target = path.resolve(raw);
+  try {
+    target = fs.realpathSync(target);
+  } catch {
+    // keep resolved path
+  }
+  let dir = target;
+  try {
+    if (fs.existsSync(target) && fs.statSync(target).isFile()) {
+      dir = path.dirname(target);
+    }
+  } catch {
+    dir = path.dirname(target);
+  }
+  const top = runGit(dir, ["rev-parse", "--show-toplevel"]);
+  if (top) {
+    try {
+      return fs.realpathSync(top);
+    } catch {
+      return path.resolve(top);
+    }
+  }
+  return dir;
+}
+
+export function normalizeRemoteUrl(url) {
+  const cleaned = String(url || "").trim();
+  if (!cleaned) return "";
+  let normalized = "";
+  const sshMatch = cleaned.match(/^(?:ssh:\/\/)?[^@]+@([^:/]+)[:/](.+)$/);
+  if (sshMatch) {
+    normalized = `${sshMatch[1]}/${sshMatch[2]}`;
+  } else {
+    normalized = cleaned.replace(/^[a-zA-Z0-9+.-]+:\/\//, "").replace(/^[^@/]+@/, "");
+  }
+  normalized = normalized.replace(/\/+$/, "");
+  if (normalized.endsWith(".git")) normalized = normalized.slice(0, -4);
+  return normalized.toLowerCase();
+}
+
+export function computeRepoId(repoRoot) {
+  const remote = runGit(repoRoot, ["remote", "get-url", "origin"]);
+  if (remote) {
+    const normalized = normalizeRemoteUrl(remote);
+    if (normalized) return normalized;
+  }
+  const digest = crypto.createHash("sha1").update(repoRoot, "utf8").digest("hex").slice(0, 8);
+  return `local/${path.basename(repoRoot)}-${digest}`;
+}
+
+export function gitMetadata(repoRoot) {
+  let branch = runGit(repoRoot, ["rev-parse", "--abbrev-ref", "HEAD"]);
+  if (branch === null) {
+    return { is_git: false, branch: "", recent_commits: [] };
+  }
+  if (branch === "HEAD") {
+    const sha = runGit(repoRoot, ["rev-parse", "--short", "HEAD"]) || "detached";
+    branch = `detached@${sha}`;
+  }
+  const logOut = runGit(repoRoot, ["log", "-n", "5", "--oneline"]) || "";
+  const recentCommits = logOut
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  return { is_git: true, branch, recent_commits: recentCommits };
+}
+
+function cachePathFor(repoId) {
+  const key = crypto.createHash("sha1").update(repoId, "utf8").digest("hex").slice(0, 16);
+  return path.join(getCacheDir(), `${key}.json`);
+}
+
+function loadRepoCache(repoId) {
+  const p = cachePathFor(repoId);
+  if (!fs.existsSync(p)) return { repo_id: repoId, files: {}, symbols: {}, repo_map: "" };
+  try {
+    const parsed = JSON.parse(fs.readFileSync(p, "utf8"));
+    return {
+      repo_id: repoId,
+      files: parsed.files || {},
+      symbols: parsed.symbols || {},
+      repo_map: parsed.repo_map || "",
+    };
+  } catch {
+    return { repo_id: repoId, files: {}, symbols: {}, repo_map: "" };
+  }
+}
+
+function saveRepoCache(repoId, cache) {
+  const p = cachePathFor(repoId);
+  fs.mkdirSync(path.dirname(p), { recursive: true });
+  const tmp = path.join(path.dirname(p), `.${path.basename(p)}.${process.pid}.tmp`);
+  fs.writeFileSync(tmp, JSON.stringify(cache), "utf8");
+  fs.renameSync(tmp, p);
+}
+
+function listAllCachedFileCounts() {
+  const dir = getCacheDir();
+  const out = {};
+  if (!fs.existsSync(dir)) return out;
+  for (const name of fs.readdirSync(dir)) {
+    if (!name.endsWith(".json")) continue;
+    try {
+      const data = JSON.parse(fs.readFileSync(path.join(dir, name), "utf8"));
+      if (data?.repo_id) {
+        out[data.repo_id] = Object.keys(data.files || {}).length;
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return out;
+}
+
+function isIndexableTextFile(absPath, maxBytes = MAX_FILE_BYTES) {
+  try {
+    const lst = fs.lstatSync(absPath);
+    if (!lst.isFile() || lst.isSymbolicLink() || lst.size === 0 || lst.size > maxBytes) {
+      return false;
+    }
+    const fd = fs.openSync(absPath, "r");
+    try {
+      const buf = Buffer.alloc(4096);
+      const n = fs.readSync(fd, buf, 0, 4096, 0);
+      return !buf.subarray(0, n).includes(0);
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+}
+
+function listRepoFiles(repoRoot, maxBytes = MAX_FILE_BYTES) {
+  if (!fs.existsSync(repoRoot)) return [];
+  const trackedRaw = runGit(repoRoot, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"]);
+  if (trackedRaw) {
+    const files = [];
+    for (const rel of trackedRaw.split("\0")) {
+      if (!rel) continue;
+      const parts = rel.split(/[\\/]/);
+      if (parts.some((p) => IGNORE_DIRS.has(p))) continue;
+      const abs = path.join(repoRoot, rel);
+      if (isIndexableTextFile(abs, maxBytes)) files.push(abs);
+    }
+    return files;
+  }
+
+  const results = [];
+  const stack = [repoRoot];
+  while (stack.length) {
+    const cur = stack.pop();
+    let entries = [];
+    try {
+      entries = fs.readdirSync(cur, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const ent of entries) {
+      if (IGNORE_DIRS.has(ent.name)) continue;
+      if (ent.name.startsWith(".team-memory")) continue;
+      const full = path.join(cur, ent.name);
+      if (ent.isDirectory() && !ent.isSymbolicLink()) {
+        stack.push(full);
+      } else if (ent.isFile() && isIndexableTextFile(full, maxBytes)) {
+        results.push(full);
+      }
+    }
+  }
+  results.sort();
+  return results;
+}
+
+function buildRepoMap(repoId, fileHashes, fileSymbols) {
+  const rels = Object.keys(fileHashes).sort();
+  if (!rels.length) return `Repo ${repoId}: no indexable files.`;
+  const byDir = new Map();
+  for (const rel of rels) {
+    const parent = path.posix.dirname(rel);
+    const key = parent === "." ? "." : parent;
+    if (!byDir.has(key)) byDir.set(key, []);
+    byDir.get(key).push(rel);
+  }
+  const lines = [`Repo Map (${repoId}, ${rels.length} files):`];
+  for (const dirName of [...byDir.keys()].sort()) {
+    const files = byDir.get(dirName);
+    lines.push(`[${dirName}/] (${files.length} files)`);
+    for (const rel of files.slice(0, 15)) {
+      const syms = fileSymbols[rel] || [];
+      let symPreview = syms.length ? ` -> ${syms.slice(0, 6).join(", ")}` : "";
+      if (syms.length > 6) symPreview += ` (+${syms.length - 6})`;
+      lines.push(`  - ${path.posix.basename(rel)}${symPreview}`);
+    }
+    if (files.length > 15) {
+      lines.push(`  ... (+${files.length - 15} more files)`);
+    }
+  }
+  let rendered = lines.join("\n");
+  if (rendered.length > MAX_REPO_MAP_CHARS) {
+    rendered = rendered.slice(0, MAX_REPO_MAP_CHARS - 20) + "\n... (truncated)";
+  }
+  return rendered;
+}
+
+function prepareFileChunks(repoId, rel, sha1, text) {
+  const chunks = chunkFile(rel, text);
+  const symNames = chunks.filter((c) => c.symbolKind !== "block").map((c) => c.symbolName);
+  const ids = [];
+  const texts = [];
+  const payloads = [];
+  chunks.forEach((chunk, idx) => {
+    const key = `${repoId}:${rel}:${sha1}:${idx}`;
+    ids.push(uuidv5Url(key));
+    texts.push(
+      `file: ${rel}\nsymbol: ${chunk.symbolName} (${chunk.symbolKind})\nsignature: ${chunk.signature}\n${chunk.text}`
+    );
+    payloads.push({
+      repo_id: repoId,
+      file_path: rel,
+      symbol_name: chunk.symbolName,
+      symbol_kind: chunk.symbolKind,
+      signature: chunk.signature,
+      start_line: chunk.startLine,
+      end_line: chunk.endLine,
+      snippet: chunk.text.slice(0, 600),
+      file_sha1: sha1,
+    });
+  });
+  return { symNames, ids, texts, payloads };
+}
+
+async function replaceCodePoints(cfg, repoId, filePaths, points) {
+  const replacementIds = new Set(points.map((point) => point.id));
+  const staleIds = [];
+  const batchSize = 200;
+  for (let i = 0; i < filePaths.length; i += batchSize) {
+    const filter = {
+      must: [
+        { key: "repo_id", match: { value: repoId } },
+        { key: "file_path", match: { any: filePaths.slice(i, i + batchSize) } },
+      ],
+    };
+    let offset = null;
+    do {
+      const page = await scrollPoints(cfg, cfg.codeCollection, filter, batchSize, offset);
+      for (const point of page.points) {
+        if (!replacementIds.has(String(point.id))) staleIds.push(point.id);
+      }
+      offset = page.nextOffset;
+    } while (offset !== null);
+  }
+
+  // A failed or partial upsert must leave the prior points available for search.
+  await upsertPoints(cfg, cfg.codeCollection, points);
+  for (let i = 0; i < staleIds.length; i += batchSize) {
+    await deletePointsByIds(cfg, cfg.codeCollection, staleIds.slice(i, i + batchSize));
+  }
+}
+
+async function ensureCodeCollection(cfg) {
+  await ensureCollection(cfg, cfg.codeCollection, cfg.embedDim, [
+    ["repo_id", "keyword"],
+    ["file_path", "keyword"],
+  ]);
+}
+
+async function ensureMemoryCollection(cfg) {
+  await ensureCollection(cfg, cfg.memoryCollection, cfg.embedDim, [
+    ["repo_id", "keyword"],
+    ["kind", "keyword"],
+    ["active", "bool"],
+  ]);
+}
+
+export async function getHealth(cfg = loadConfig()) {
+  const [qdrant, embedder] = await Promise.all([qdrantHealth(cfg), checkEmbedderHealth(cfg)]);
+  return {
+    status: qdrant.ok ? "ok" : "degraded",
+    qdrant,
+    embedder,
+    ollama: embedder,
+  };
+}
+
+export async function testQdrantConnection(qdrantUrl, qdrantApiKey = "") {
+  const baseCfg = loadConfig();
+  const testCfg = {
+    ...baseCfg,
+    qdrantUrl: String(qdrantUrl || baseCfg.qdrantUrl).trim().replace(/\/+$/, ""),
+    qdrantApiKey: String(qdrantApiKey ?? baseCfg.qdrantApiKey).trim(),
+  };
+  const qRes = await qdrantHealth(testCfg);
+  const embRes = await checkEmbedderHealth(testCfg);
+  return {
+    ok: qRes.ok,
+    qdrantUrl: testCfg.qdrantUrl,
+    qdrant: qRes,
+    embedder: embRes,
+  };
+}
+
+export async function indexRepo(repoPath, cfg = loadConfig(), meta = {}) {
+  const t0 = Date.now();
+  const repoRoot = resolveRepoRoot(repoPath);
+  const repoId = computeRepoId(repoRoot);
+  const policy = isPathAllowed(repoRoot);
+  if (!policy.allowed) {
+    return { repo_id: repoId, skipped: true, reason: policy.reason };
+  }
+
+  try {
+    await ensureCodeCollection(cfg);
+    const cache = loadRepoCache(repoId);
+    const prevHashes = { ...(cache.files || {}) };
+    const prevSymbols = { ...(cache.symbols || {}) };
+
+    const diskFiles = listRepoFiles(repoRoot);
+    const currentHashes = {};
+    const currentSymbols = {};
+    const changed = [];
+
+    for (const absPath of diskFiles) {
+      const rel = path.relative(repoRoot, absPath).split(path.sep).join("/");
+      let rawBytes;
+      try {
+        rawBytes = fs.readFileSync(absPath);
+      } catch {
+        continue;
+      }
+      const sha1 = crypto.createHash("sha1").update(rawBytes).digest("hex");
+      currentHashes[rel] = sha1;
+      if (prevHashes[rel] === sha1) {
+        currentSymbols[rel] = prevSymbols[rel] || [];
+      } else {
+        changed.push({ rel, sha1, text: rawBytes.toString("utf8") });
+      }
+    }
+
+    const deleted = Object.keys(prevHashes).filter((rel) => !(rel in currentHashes));
+
+    const batchIds = [];
+    const batchTexts = [];
+    const batchPayloads = [];
+
+    for (const item of changed) {
+      const prep = prepareFileChunks(repoId, item.rel, item.sha1, item.text);
+      currentSymbols[item.rel] = prep.symNames;
+      batchIds.push(...prep.ids);
+      batchTexts.push(...prep.texts);
+      batchPayloads.push(...prep.payloads);
+    }
+
+    const allPoints = [];
+    if (batchTexts.length > 0) {
+      const BATCH = 32;
+      for (let i = 0; i < batchTexts.length; i += BATCH) {
+        const subTexts = batchTexts.slice(i, i + BATCH);
+        const vectors = await embedBatch(subTexts, cfg);
+        for (let j = 0; j < subTexts.length; j++) {
+          allPoints.push({
+            id: batchIds[i + j],
+            vector: vectors[j],
+            payload: batchPayloads[i + j],
+          });
+        }
+      }
+    }
+
+    const affectedPaths = [...deleted, ...changed.map((item) => item.rel)];
+    await replaceCodePoints(cfg, repoId, affectedPaths, allPoints);
+    const chunksUpserted = allPoints.length;
+
+    const repoMap = buildRepoMap(repoId, currentHashes, currentSymbols);
+    saveRepoCache(repoId, {
+      repo_id: repoId,
+      files: currentHashes,
+      symbols: currentSymbols,
+      repo_map: repoMap,
+    });
+
+    recordEvent({
+      ...meta,
+      repoId,
+      event: "index_repo",
+      latencyMs: Date.now() - t0,
+      detail: `${changed.length} files, ${chunksUpserted} chunks`,
+      ok: true,
+    });
+
+    return {
+      repo_id: repoId,
+      total_files: Object.keys(currentHashes).length,
+      files_indexed: changed.length,
+      files_skipped: Object.keys(currentHashes).length - changed.length,
+      files_deleted: deleted.length,
+      chunks_upserted: chunksUpserted,
+    };
+  } catch (err) {
+    recordEvent({
+      ...meta,
+      repoId,
+      event: "index_repo",
+      latencyMs: Date.now() - t0,
+      detail: String(err?.message || err),
+      ok: false,
+    });
+    return unavailable(err, { repo_id: repoId, indexed: 0 });
+  }
+}
+
+export async function indexFile(repoPath, filePath, cfg = loadConfig(), meta = {}) {
+  const t0 = Date.now();
+  const repoRoot = resolveRepoRoot(repoPath);
+  const repoId = computeRepoId(repoRoot);
+  const policy = isPathAllowed(repoRoot);
+  if (!policy.allowed) {
+    return { repo_id: repoId, skipped: true, reason: policy.reason };
+  }
+
+  let abs = path.isAbsolute(filePath) ? path.resolve(filePath) : path.resolve(repoRoot, filePath);
+  try {
+    abs = fs.realpathSync(abs);
+  } catch {
+    // missing / deleted
+  }
+  const rel = path.relative(repoRoot, abs).split(path.sep).join("/");
+  if (!rel || rel.startsWith("..")) {
+    return { repo_id: repoId, file_path: filePath, skipped: true };
+  }
+
+  try {
+    await ensureCodeCollection(cfg);
+    const cache = loadRepoCache(repoId);
+    const files = { ...(cache.files || {}) };
+    const symbols = { ...(cache.symbols || {}) };
+
+    if (!fs.existsSync(abs) || !isIndexableTextFile(abs)) {
+      await deleteByFilter(cfg, cfg.codeCollection, {
+        must: [
+          { key: "repo_id", match: { value: repoId } },
+          { key: "file_path", match: { value: rel } },
+        ],
+      });
+      delete files[rel];
+      delete symbols[rel];
+      const repoMap = buildRepoMap(repoId, files, symbols);
+      saveRepoCache(repoId, { repo_id: repoId, files, symbols, repo_map: repoMap });
+      return { repo_id: repoId, file_path: rel, deleted: true, chunks_upserted: 0 };
+    }
+
+    const rawBytes = fs.readFileSync(abs);
+    const sha1 = crypto.createHash("sha1").update(rawBytes).digest("hex");
+    if (files[rel] === sha1) {
+      return { repo_id: repoId, file_path: rel, skipped: true, chunks_upserted: 0 };
+    }
+
+    const prep = prepareFileChunks(repoId, rel, sha1, rawBytes.toString("utf8"));
+    let points = [];
+    if (prep.texts.length > 0) {
+      const vectors = await embedBatch(prep.texts, cfg);
+      points = prep.ids.map((id, idx) => ({
+        id,
+        vector: vectors[idx],
+        payload: prep.payloads[idx],
+      }));
+    }
+
+    await replaceCodePoints(cfg, repoId, [rel], points);
+
+    files[rel] = sha1;
+    symbols[rel] = prep.symNames;
+    const repoMap = buildRepoMap(repoId, files, symbols);
+    saveRepoCache(repoId, { repo_id: repoId, files, symbols, repo_map: repoMap });
+    recordEvent({
+      ...meta,
+      repoId,
+      event: "index_file",
+      latencyMs: Date.now() - t0,
+      detail: `${rel} (${prep.ids.length} chunks)`,
+      ok: true,
+    });
+    return { repo_id: repoId, file_path: rel, chunks_upserted: prep.ids.length };
+  } catch (err) {
+    recordEvent({
+      ...meta,
+      repoId,
+      event: "index_file",
+      latencyMs: Date.now() - t0,
+      detail: `${rel}: ${String(err?.message || err)}`,
+      ok: false,
+    });
+    return unavailable(err, { repo_id: repoId, file_path: rel });
+  }
+}
+
+export async function searchCode(repoPath, query, topK = 5, cfg = loadConfig(), meta = {}) {
+  const t0 = Date.now();
+  const repoRoot = resolveRepoRoot(repoPath);
+  const repoId = computeRepoId(repoRoot);
+  const limit = Math.max(1, Math.min(Number(topK) || 5, 15));
+  try {
+    await ensureCodeCollection(cfg);
+    const [vec] = await embedBatch([query], cfg);
+    const hits = await searchPoints(
+      cfg,
+      cfg.codeCollection,
+      vec,
+      { must: [{ key: "repo_id", match: { value: repoId } }] },
+      limit
+    );
+    const results = hits.map((h) => {
+      const p = h.payload || {};
+      return {
+        file_path: p.file_path || "",
+        symbol_name: p.symbol_name || "",
+        symbol_kind: p.symbol_kind || "",
+        start_line: p.start_line || 1,
+        end_line: p.end_line || 1,
+        signature: p.signature || "",
+        score: Math.round(Number(h.score || 0) * 10000) / 10000,
+      };
+    });
+    if (!meta.skipEvent) {
+      recordEvent({
+        ...meta,
+        repoId,
+        event: "search_code",
+        latencyMs: Date.now() - t0,
+        detail: `${results.length} hits for "${String(query || "").slice(0, 60)}"`,
+        ok: true,
+      });
+    }
+    return { results };
+  } catch (err) {
+    if (!meta.skipEvent) {
+      recordEvent({
+        ...meta,
+        repoId,
+        event: "search_code",
+        latencyMs: Date.now() - t0,
+        detail: String(err?.message || err),
+        ok: false,
+      });
+    }
+    return unavailable(err, { results: [] });
+  }
+}
+
+export async function codeHints(repoPath, query, topK = 4, minScore = 0.48, cfg = loadConfig(), meta = {}) {
+  const t0 = Date.now();
+  const repoRoot = resolveRepoRoot(repoPath);
+  const repoId = computeRepoId(repoRoot);
+  const res = await searchCode(repoPath, query, topK, cfg, { ...meta, skipEvent: true });
+  if (res.unavailable) {
+    return { hits: [], hint_block: "", unavailable: true };
+  }
+  const hits = (res.results || []).filter((h) => (h.score || 0) >= minScore);
+  if (!hits.length) return { hits: [], hint_block: "" };
+  const lines = ["[team-memory code hints] Relevant symbols (use get_symbol before full read):"];
+  for (const h of hits) {
+    lines.push(`- ${h.file_path}:L${h.start_line}-${h.end_line} (${h.symbol_name}) — ${h.signature}`);
+  }
+  recordEvent({
+    ...meta,
+    repoId,
+    event: "code_hints",
+    latencyMs: Date.now() - t0,
+    tokensSavedEst: Math.min(1200, hits.length * 250),
+    detail: `${hits.length} hints (${hits[0].symbol_name})`,
+    ok: true,
+  });
+  return { hits, hint_block: lines.join("\n").slice(0, 650) };
+}
+
+export function getSymbol(repoPath, filePath, symbolName = "", meta = {}) {
+  const t0 = Date.now();
+  const repoRoot = resolveRepoRoot(repoPath);
+  const repoId = computeRepoId(repoRoot);
+  const target = path.isAbsolute(filePath)
+    ? path.resolve(expandUser(filePath))
+    : path.resolve(repoRoot, filePath);
+  if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
+    return { found: false, error: `File not found: ${filePath}` };
+  }
+  let realTarget = target;
+  try {
+    realTarget = fs.realpathSync(target);
+  } catch {
+    return { found: false, error: `File not accessible: ${filePath}` };
+  }
+  const relRaw = path.relative(repoRoot, realTarget);
+  if (!relRaw || relRaw.startsWith("..") || path.isAbsolute(relRaw)) {
+    return { found: false, error: `Access denied: path is outside repository root (${filePath}).` };
+  }
+  const policy = isPathAllowed(realTarget);
+  if (!policy.allowed) {
+    return { found: false, error: `Access denied by allowlist policy (${policy.reason}).` };
+  }
+  const stat = fs.statSync(realTarget);
+  if (stat.size > MAX_SYMBOL_FILE_BYTES) {
+    return {
+      found: false,
+      error: `File exceeds maximum size (${MAX_SYMBOL_FILE_BYTES} bytes) for get_symbol: ${filePath}`,
+    };
+  }
+  const rawBytes = fs.readFileSync(realTarget);
+  if (rawBytes.subarray(0, 8192).includes(0)) {
+    return { found: false, error: `Binary file is not supported by get_symbol: ${filePath}` };
+  }
+  const rel = relRaw.split(path.sep).join("/");
+  const text = rawBytes.toString("utf8");
+  const res = !String(symbolName || "").trim()
+    ? {
+        found: true,
+        file_path: rel,
+        mode: "skeleton",
+        content: buildFileSkeleton(rel, text),
+      }
+    : extractSymbolSlice(rel, text, symbolName);
+  const savedChars = res.found && res.content ? Math.max(0, text.length - res.content.length) : 0;
+  recordEvent({
+    ...meta,
+    repoId,
+    event: "get_symbol",
+    latencyMs: Date.now() - t0,
+    tokensSavedEst: Math.round(savedChars / 4),
+    detail: `${rel}${symbolName ? `#${symbolName}` : " (skeleton)"}`,
+    ok: Boolean(res.found),
+  });
+  return res;
+}
+
+export async function saveMemory(
+  { repoPath, content, kind, branch = "", supersedesId = "" },
+  cfg = loadConfig(),
+  meta = {}
+) {
+  const t0 = Date.now();
+  const normalizedKind = String(kind || "").trim().toLowerCase();
+  if (!VALID_KINDS.has(normalizedKind)) {
+    throw new Error(`Invalid kind '${kind}'. Must be one of: ${[...VALID_KINDS].sort().join(", ")}`);
+  }
+  const trimmed = String(content || "").trim().slice(0, 2000);
+  if (!trimmed) {
+    throw new Error("Memory content cannot be empty.");
+  }
+
+  const repoRoot = resolveRepoRoot(repoPath);
+  const repoId = computeRepoId(repoRoot);
+  const effectiveBranch = String(branch || "").trim() || gitMetadata(repoRoot).branch || "";
+
+  try {
+    await ensureMemoryCollection(cfg);
+    if (String(supersedesId || "").trim()) {
+      await setPayload(cfg, cfg.memoryCollection, { active: false }, [String(supersedesId).trim()]);
+    }
+    const id = crypto.randomUUID();
+    const createdAt = new Date().toISOString();
+    const [vector] = await embedBatch([`[${normalizedKind}] ${trimmed}`], cfg);
+    const payload = {
+      repo_id: repoId,
+      kind: normalizedKind,
+      content: trimmed,
+      branch: effectiveBranch,
+      created_at: createdAt,
+      active: true,
+    };
+    await upsertPoints(cfg, cfg.memoryCollection, [{ id, vector, payload }]);
+    recordEvent({
+      ...meta,
+      repoId,
+      event: "save_memory",
+      latencyMs: Date.now() - t0,
+      detail: `[${normalizedKind}] ${trimmed.slice(0, 80)}`,
+      ok: true,
+    });
+    return { id, ...payload };
+  } catch (err) {
+    recordEvent({
+      ...meta,
+      repoId,
+      event: "save_memory",
+      latencyMs: Date.now() - t0,
+      detail: String(err?.message || err),
+      ok: false,
+    });
+    return unavailable(err, { saved: false });
+  }
+}
+
+export async function searchMemory(
+  { repoPath, query, kind = "", topK = 5 },
+  cfg = loadConfig(),
+  meta = {}
+) {
+  const t0 = Date.now();
+  const repoRoot = resolveRepoRoot(repoPath);
+  const repoId = computeRepoId(repoRoot);
+  const limit = Math.max(1, Math.min(Number(topK) || 5, 15));
+  const must = [
+    { key: "repo_id", match: { value: repoId } },
+    { key: "active", match: { value: true } },
+  ];
+  const k = String(kind || "").trim().toLowerCase();
+  if (k) {
+    if (!VALID_KINDS.has(k)) {
+      throw new Error(`Invalid kind '${kind}'. Must be one of: ${[...VALID_KINDS].sort().join(", ")}`);
+    }
+    must.push({ key: "kind", match: { value: k } });
+  }
+
+  try {
+    await ensureMemoryCollection(cfg);
+    const [vec] = await embedBatch([query], cfg);
+    const hits = await searchPoints(cfg, cfg.memoryCollection, vec, { must }, limit);
+    const results = hits.map((h) => {
+      const p = h.payload || {};
+      return {
+        id: String(h.id),
+        kind: p.kind || "",
+        content: p.content || "",
+        branch: p.branch || "",
+        created_at: p.created_at || "",
+        score: Math.round(Number(h.score || 0) * 10000) / 10000,
+      };
+    });
+    recordEvent({
+      ...meta,
+      repoId,
+      event: "search_memory",
+      latencyMs: Date.now() - t0,
+      tokensSavedEst: results.length * 150,
+      detail: `${results.length} hits for "${String(query || "").slice(0, 60)}"`,
+      ok: true,
+    });
+    return { results };
+  } catch (err) {
+    recordEvent({
+      ...meta,
+      repoId,
+      event: "search_memory",
+      latencyMs: Date.now() - t0,
+      detail: String(err?.message || err),
+      ok: false,
+    });
+    return unavailable(err, { results: [] });
+  }
+}
+
+function sanitizePositiveInt(val, fallback, max) {
+  const n = Number(val);
+  if (!Number.isFinite(n) || n <= 0) return fallback;
+  return Math.min(Math.trunc(n), max);
+}
+
+export async function recentMemories(repoPathOrId, limit = 5, cfg = loadConfig(), isRepoId = false) {
+  const repoId = isRepoId ? repoPathOrId : computeRepoId(resolveRepoRoot(repoPathOrId));
+  const safeLimit = sanitizePositiveInt(limit, 5, 200);
+  await ensureMemoryCollection(cfg);
+  const all = [];
+  let offset = null;
+  const filter = {
+    must: [
+      { key: "repo_id", match: { value: repoId } },
+      { key: "active", match: { value: true } },
+    ],
+  };
+  while (true) {
+    const { points, nextOffset } = await scrollPoints(cfg, cfg.memoryCollection, filter, 200, offset);
+    for (const pt of points) {
+      const p = pt.payload || {};
+      all.push({
+        id: String(pt.id),
+        repo_id: p.repo_id || repoId,
+        kind: p.kind || "",
+        content: p.content || "",
+        branch: p.branch || "",
+        created_at: p.created_at || "",
+      });
+    }
+    if (nextOffset === null || nextOffset === undefined || all.length >= MAX_MEMORY_SCROLL) break;
+    offset = nextOffset;
+  }
+  all.sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)));
+  return all.slice(0, safeLimit);
+}
+
+export async function listMemories(repoId = "", limit = 200, cfg = loadConfig()) {
+  const safeLimit = sanitizePositiveInt(limit, 200, 2000);
+  await ensureMemoryCollection(cfg);
+  const must = [{ key: "active", match: { value: true } }];
+  if (repoId && repoId.trim()) {
+    must.push({ key: "repo_id", match: { value: repoId.trim() } });
+  }
+  const items = [];
+  let offset = null;
+  while (true) {
+    const { points, nextOffset } = await scrollPoints(
+      cfg,
+      cfg.memoryCollection,
+      { must },
+      200,
+      offset
+    );
+    for (const pt of points) {
+      const p = pt.payload || {};
+      items.push({
+        id: String(pt.id),
+        repo_id: p.repo_id || "",
+        kind: p.kind || "",
+        content: p.content || "",
+        branch: p.branch || "",
+        created_at: p.created_at || "",
+      });
+    }
+    if (nextOffset === null || nextOffset === undefined || items.length >= MAX_MEMORY_SCROLL) break;
+    offset = nextOffset;
+  }
+  items.sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)));
+  return items.slice(0, safeLimit);
+}
+
+export async function deleteMemory(idOrPrefix, cfg = loadConfig()) {
+  const needle = String(idOrPrefix || "").trim();
+  if (!needle) return { status: "not_found", matches: [] };
+  await ensureMemoryCollection(cfg);
+
+  if (UUID_RE.test(needle)) {
+    const found = await getPointsByIds(cfg, cfg.memoryCollection, [needle]);
+    if (!found.length) return { status: "not_found", matches: [] };
+    const exactId = String(found[0].id);
+    await deletePointsByIds(cfg, cfg.memoryCollection, [exactId]);
+    return { status: "deleted", matches: [exactId] };
+  }
+
+  let match = null;
+  let offset = null;
+  do {
+    const page = await scrollPoints(cfg, cfg.memoryCollection, undefined, 200, offset);
+    for (const pt of page.points) {
+      const id = String(pt.id);
+      if (!id.startsWith(needle)) continue;
+      if (match !== null) return { status: "ambiguous", matches: [match, id] };
+      match = id;
+    }
+    offset = page.nextOffset;
+  } while (offset !== null);
+
+  if (match === null) return { status: "not_found", matches: [] };
+  const matches = [match];
+  await deletePointsByIds(cfg, cfg.memoryCollection, matches);
+  return { status: "deleted", matches };
+}
+
+export async function pruneHandoffs(repoId, keep = 3, cfg = loadConfig()) {
+  const targetRepo = String(repoId || "").trim();
+  if (!targetRepo) throw new Error("repo_id is required");
+  await ensureMemoryCollection(cfg);
+  const filter = {
+    must: [
+      { key: "repo_id", match: { value: targetRepo } },
+      { key: "kind", match: { value: "handoff" } },
+      { key: "active", match: { value: true } },
+    ],
+  };
+  const handoffs = [];
+  let offset = null;
+  while (true) {
+    const { points, nextOffset } = await scrollPoints(cfg, cfg.memoryCollection, filter, 100, offset);
+    for (const pt of points) {
+      handoffs.push({
+        id: String(pt.id),
+        created_at: String(pt.payload?.created_at || ""),
+      });
+    }
+    if (nextOffset === null || nextOffset === undefined) break;
+    offset = nextOffset;
+  }
+  handoffs.sort((a, b) => b.created_at.localeCompare(a.created_at));
+  const keepN = Math.max(0, Number(keep) || 0);
+  const stale = handoffs.slice(keepN).map((h) => h.id);
+  if (stale.length) {
+    await setPayload(cfg, cfg.memoryCollection, { active: false }, stale);
+  }
+  return {
+    repo_id: targetRepo,
+    kept: Math.min(handoffs.length, keepN),
+    deactivated: stale.length,
+  };
+}
+
+export async function listRepos(cfg = loadConfig()) {
+  const [codeCounts, memCounts] = await Promise.all([
+    facetRepoCounts(cfg, cfg.codeCollection),
+    facetRepoCounts(cfg, cfg.memoryCollection),
+  ]);
+  const fileCounts = listAllCachedFileCounts();
+  const ids = new Set([
+    ...Object.keys(codeCounts),
+    ...Object.keys(memCounts),
+    ...Object.keys(fileCounts),
+  ]);
+  const repos = [...ids].map((rid) => ({
+    repo_id: rid,
+    code_chunks: codeCounts[rid] || 0,
+    team_memories: memCounts[rid] || 0,
+    cached_files: fileCounts[rid] || 0,
+  }));
+  repos.sort(
+    (a, b) => b.code_chunks - a.code_chunks || b.team_memories - a.team_memories
+  );
+  return repos;
+}
+
+export async function purgeRepo({ repoId = "", repoPath = "", keepMemories = false }, cfg = loadConfig()) {
+  let rid = String(repoId || "").trim();
+  if (!rid) {
+    if (!String(repoPath || "").trim()) {
+      throw new Error("Provide repo_id or repo_path");
+    }
+    rid = computeRepoId(resolveRepoRoot(repoPath));
+  }
+  try {
+    await deleteByFilter(cfg, cfg.codeCollection, {
+      must: [{ key: "repo_id", match: { value: rid } }],
+    });
+  } catch {
+    // collection might not exist
+  }
+  const cpath = cachePathFor(rid);
+  let removedCache = false;
+  if (fs.existsSync(cpath)) {
+    fs.unlinkSync(cpath);
+    removedCache = true;
+  }
+  if (!keepMemories) {
+    try {
+      await deleteByFilter(cfg, cfg.memoryCollection, {
+        must: [{ key: "repo_id", match: { value: rid } }],
+      });
+    } catch {
+      // collection might not exist
+    }
+  }
+  return {
+    repo_id: rid,
+    purged_code: true,
+    purged_memories: !keepMemories,
+    removed_cache: removedCache,
+  };
+}
+
+export async function getRepoContext(repoPath, cfg = loadConfig(), meta = {}) {
+  const t0 = Date.now();
+  const repoRoot = resolveRepoRoot(repoPath);
+  const repoId = computeRepoId(repoRoot);
+  const cache = loadRepoCache(repoId);
+  const gitMeta = gitMetadata(repoRoot);
+  let memories = [];
+  let memoriesUnavailable = false;
+  try {
+    memories = await recentMemories(repoId, 5, cfg, true);
+  } catch {
+    memoriesUnavailable = true;
+  }
+  const out = {
+    repo_id: repoId,
+    branch: gitMeta.branch || "",
+    recent_commits: gitMeta.recent_commits || [],
+    memories,
+    repo_map: cache.repo_map || "Not indexed yet. Call index_repo(repo_path).",
+  };
+  if (memoriesUnavailable) out.memories_unavailable = true;
+  if (!meta.skipEvent) {
+    recordEvent({
+      ...meta,
+      repoId,
+      event: "get_repo_context",
+      latencyMs: Date.now() - t0,
+      tokensSavedEst: memories.length * 120 + (cache.repo_map ? 400 : 0),
+      detail: `${memories.length} memories`,
+      ok: !memoriesUnavailable,
+    });
+  }
+  return out;
+}
+
+export function formatSessionBrief(repoId, meta, memories, repoMap, indexingQueued = false) {
+  const lines = [`[team-memory] repo=${repoId}`];
+  if (meta?.is_git) {
+    lines.push(`Branch: ${meta.branch || ""}`);
+    if (Array.isArray(meta.recent_commits) && meta.recent_commits.length) {
+      lines.push(`Recent commits: ${meta.recent_commits.slice(0, 5).join(" | ")}`);
+    }
+  }
+  if (Array.isArray(memories) && memories.length) {
+    lines.push("Active memories:");
+    for (const mem of memories.slice(0, 5)) {
+      const snippet = String(mem.content || "").replace(/\s+/g, " ").slice(0, 220);
+      lines.push(`- [${mem.kind}] (${String(mem.id).slice(0, 8)}) ${snippet}`);
+    }
+  } else {
+    lines.push("Active memories: none recorded yet.");
+  }
+
+  if (repoMap) {
+    const used = lines.reduce((acc, l) => acc + l.length + 1, 0);
+    const remaining = MAX_BRIEF_CHARS - used - 40;
+    if (remaining > 120) {
+      let excerpt = repoMap.slice(0, remaining);
+      if (repoMap.length > remaining) {
+        const lastNl = excerpt.lastIndexOf("\n");
+        if (lastNl > 0) excerpt = excerpt.slice(0, lastNl);
+        excerpt += "\n...";
+      }
+      lines.push(excerpt);
+    }
+  } else if (indexingQueued) {
+    lines.push("Code index: initial background AST indexing queued.");
+  }
+  return lines.join("\n").slice(0, MAX_BRIEF_CHARS);
+}

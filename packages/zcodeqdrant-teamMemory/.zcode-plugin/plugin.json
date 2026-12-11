@@ -1,0 +1,11 @@
+{
+  "name": "zcodeqdrant-teammemory",
+  "version": "0.1.0",
+  "description": "Self-contained Qdrant-backed persistent team memory, semantic symbol search, token-saving hooks, and Live Session dashboard for ZCode.",
+  "author": {
+    "name": "Qdrant Team Memory"
+  },
+  "skills": "./skills",
+  "hooks": "./hooks/hooks.json",
+  "mcpServers": "./.mcp.json"
+}

@@ -80,6 +80,8 @@ window.__ModuleLoader__.load({
 .dqtm-pbadge.dsh { background: rgba(79,140,255,0.22); color: #93c5fd; }
 .dqtm-pbadge.antigravity { background: rgba(168,85,247,0.22); color: #d8b4fe; }
 .dqtm-pbadge.codex { background: rgba(34,197,94,0.22); color: #86efac; }
+.dqtm-pbadge.opencode { background: rgba(249,115,22,0.22); color: #fdba74; }
+.dqtm-pbadge.zcode { background: rgba(6,182,212,0.22); color: #67e8f9; }
 .dqtm-bar-row { display: grid; grid-template-columns: 145px 1fr 90px; gap: 10px; align-items: center; margin-bottom: 8px; font-size: 12px; }
 .dqtm-bar-track { height: 8px; background: rgba(255,255,255,0.07); border-radius: 99px; overflow: hidden; }
 .dqtm-bar-fill { height: 100%; border-radius: 99px; background: linear-gradient(90deg, #4f8cff, #a855f7); }

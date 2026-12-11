@@ -11,12 +11,14 @@ const PACKAGES = path.join(ROOT, "packages");
 const DIST = path.join(ROOT, "dist");
 const AGY_DIR = path.join(PACKAGES, "agyqdrant-teamMemory");
 const CODEX_DIR = path.join(PACKAGES, "codexqdrant-teamMemory");
+const OPENCODE_DIR = path.join(PACKAGES, "opencodeqdrant-teamMemory");
+const ZCODE_DIR = path.join(PACKAGES, "zcodeqdrant-teamMemory");
 const DSH_SRC = path.join(PACKAGES, "dshqdrant-teamMemory");
 const DSH_MANIFEST = JSON.parse(fs.readFileSync(path.join(DSH_SRC, "package.json"), "utf8"));
 const DSH_TGZ = path.join(DIST, `${path.basename(DSH_SRC)}-${DSH_MANIFEST.version}.tgz`);
 
 const CANONICAL_CORE = path.join(PACKAGES, "shared-core");
-const TARGET_CORES = [AGY_DIR, CODEX_DIR, DSH_SRC].map((dir) => path.join(dir, "core"));
+const TARGET_CORES = [AGY_DIR, CODEX_DIR, OPENCODE_DIR, ZCODE_DIR, DSH_SRC].map((dir) => path.join(dir, "core"));
 
 const args = new Set(process.argv.slice(2));
 const checkOnly = args.has("--check");
@@ -93,6 +95,8 @@ function packDistArchives() {
     for (const [src, manifestPath] of [
       [AGY_DIR, "plugin.json"],
       [CODEX_DIR, ".codex-plugin/plugin.json"],
+      [OPENCODE_DIR, "package.json"],
+      [ZCODE_DIR, ".zcode-plugin/plugin.json"],
     ]) {
       const folder = path.basename(src);
       const { version } = JSON.parse(fs.readFileSync(path.join(src, manifestPath), "utf8"));
@@ -130,7 +134,7 @@ if (checkOnly) {
   if (!checkCoreParity()) {
     process.exit(1);
   }
-  console.log("Core parity check passed across all 3 packages.");
+  console.log(`Core parity check passed across all ${TARGET_CORES.length} packages.`);
   process.exit(0);
 }
 

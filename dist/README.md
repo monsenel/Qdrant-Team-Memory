@@ -26,6 +26,30 @@ bash install.sh
 
 The ZIP contains the same plugin files. Reopen Antigravity after installation. [Antigravity setup guide](../packages/agyqdrant-teamMemory/README.md)
 
+## OpenCode
+
+Download `opencodeqdrant-teamMemory-0.1.0.tar.gz` and run:
+
+```sh
+tar -xzf opencodeqdrant-teamMemory-0.1.0.tar.gz
+cd opencodeqdrant-teamMemory
+bash install.sh
+```
+
+The ZIP contains the same plugin files. Reopen OpenCode after installation. [OpenCode setup and uninstall guide](../packages/opencodeqdrant-teamMemory/README.md)
+
+## ZCode
+
+Download `zcodeqdrant-teamMemory-0.1.0.tar.gz` and run:
+
+```sh
+tar -xzf zcodeqdrant-teamMemory-0.1.0.tar.gz
+cd zcodeqdrant-teamMemory
+bash install.sh
+```
+
+The ZIP contains the same plugin files. Reopen ZCode after installation. [ZCode setup and uninstall guide](../packages/zcodeqdrant-teamMemory/README.md)
+
 ## DeepSeek Harness
 
 Download `dshqdrant-teamMemory-0.1.0.tgz` and run:
