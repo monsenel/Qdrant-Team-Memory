@@ -1,0 +1,13 @@
+# Global Token & Memory Rules (`opencodeqdrant-teamMemory`)
+
+1. **Use repo context & symbol search first:** Before scanning whole files in an allowlisted project, call `qdrant-teammemory` MCP tools (`get_repo_context`, `search_code`, `get_symbol`).
+2. **MCP tools (`qdrant-teammemory`):**
+   - `get_repo_context` — `{"repo_path": "..."}` (repo map + recent memories)
+   - `search_code` — `{"repo_path": "...", "query": "...", "top_k": 5}` (semantic symbol search)
+   - `get_symbol` — `{"repo_path": "...", "file_path": "<rel>", "symbol_name": "..."}` (file skeleton or numbered symbol slice)
+   - `index_repo` — `{"repo_path": "..."}`
+   - `search_memory` — `{"repo_path": "...", "query": "...", "kind": "", "top_k": 5}`
+   - `save_memory` — `{"repo_path": "...", "content": "...", "kind": "decision|rejected_approach|gotcha|handoff|architecture", "supersedes_id": ""}`
+   - `configure_team_memory` — inspect/update Qdrant address or get Config Web UI URL (`http://127.0.0.1:8769`).
+3. **Avoid duplicate & oversized reads:** Use `get_symbol` or `offset`/`limit` on large files (>400 lines).
+4. **Crisp memories:** Keep `save_memory` entries to 1–3 factual sentences; save a `handoff` before ending long multi-phase sessions.

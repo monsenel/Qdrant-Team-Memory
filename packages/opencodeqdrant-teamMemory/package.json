@@ -1,0 +1,11 @@
+{
+  "name": "opencodeqdrant-teammemory",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Self-contained Qdrant-backed persistent team memory, semantic symbol search, Read Guard, post-edit auto-indexing, and Live Session dashboard for OpenCode.",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "license": "MIT"
+}

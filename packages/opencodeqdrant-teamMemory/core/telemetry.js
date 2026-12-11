@@ -1,0 +1,427 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+
+import { getCacheDir } from "./config.js";
+
+const MAX_LINES = 2000;
+const KEEP_LINES = 1500;
+const ACTIVE_WINDOW_MS = 15 * 60 * 1000;
+
+export function getTelemetryPath() {
+  return path.join(getCacheDir(), "telemetry.jsonl");
+}
+
+function maybeTrim(filePath) {
+  const lockPath = `${filePath}.trim.lock`;
+  let lockFd = null;
+  try {
+    try {
+      lockFd = fs.openSync(lockPath, "wx");
+    } catch (err) {
+      if (err?.code === "EEXIST") {
+        // Recover stale lock older than 10s
+        try {
+          const st = fs.statSync(lockPath);
+          if (Date.now() - st.mtimeMs > 10_000) {
+            fs.unlinkSync(lockPath);
+            lockFd = fs.openSync(lockPath, "wx");
+          } else {
+            return;
+          }
+        } catch {
+          return;
+        }
+      } else {
+        return;
+      }
+    }
+    const raw = fs.readFileSync(filePath, "utf8");
+    const lines = raw.split(/\r?\n/).filter((l) => l.trim());
+    if (lines.length <= MAX_LINES) return;
+    const kept = lines.slice(-KEEP_LINES);
+    const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmp, kept.join("\n") + "\n", "utf8");
+    fs.renameSync(tmp, filePath);
+  } catch {
+    // ignore trim errors
+  } finally {
+    if (lockFd !== null) {
+      try {
+        fs.closeSync(lockFd);
+      } catch {
+        // ignore
+      }
+      try {
+        fs.unlinkSync(lockPath);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+export function recordEvent({
+  platform = "unknown",
+  sessionId = "default",
+  repoId = "",
+  event = "op",
+  latencyMs = 0,
+  tokensSavedEst = 0,
+  detail = "",
+  ok = true,
+} = {}) {
+  try {
+    const tPath = getTelemetryPath();
+    fs.mkdirSync(path.dirname(tPath), { recursive: true });
+    const rec = {
+      id: crypto.randomUUID().slice(0, 12),
+      ts: new Date().toISOString(),
+      platform: String(platform || process.env.QDRANT_TM_PLATFORM || "unknown"),
+      sessionId: String(sessionId || process.env.QDRANT_TM_SESSION_ID || "default"),
+      repoId: String(repoId || ""),
+      event: String(event || "op"),
+      latencyMs: Math.max(0, Math.round(Number(latencyMs) || 0)),
+      tokensSavedEst: Math.max(0, Math.round(Number(tokensSavedEst) || 0)),
+      detail: String(detail || "").slice(0, 260),
+      ok: ok !== false,
+    };
+    fs.appendFileSync(tPath, JSON.stringify(rec) + "\n", "utf8");
+    if (Math.random() < 0.05) maybeTrim(tPath);
+    return rec;
+  } catch {
+    return null;
+  }
+}
+
+export function clearTelemetry() {
+  try {
+    const tPath = getTelemetryPath();
+    if (fs.existsSync(tPath)) {
+      fs.writeFileSync(tPath, "", "utf8");
+    }
+    return { ok: true };
+  } catch {
+    return { ok: false };
+  }
+}
+
+function readAllEvents() {
+  const tPath = getTelemetryPath();
+  if (!fs.existsSync(tPath)) return [];
+  try {
+    const raw = fs.readFileSync(tPath, "utf8");
+    const out = [];
+    for (const line of raw.split(/\r?\n/)) {
+      const s = line.trim();
+      if (!s) continue;
+      try {
+        out.push(JSON.parse(s));
+      } catch {
+        // skip corrupt line
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function categoryForEvent(ev) {
+  switch (ev) {
+    case "read_guard_large":
+      return "guard_large";
+    case "read_guard_dup":
+      return "guard_dup";
+    case "get_symbol":
+    case "search_code":
+      return "symbol_slice";
+    case "code_hints":
+    case "session_start":
+    case "get_repo_context":
+    case "search_memory":
+      return "hints";
+    case "rtk_rewrite":
+      return "rtk";
+    default:
+      return "other";
+  }
+}
+
+function savingsMeta(tokens) {
+  const tok = Math.max(0, Number(tokens || 0));
+  return {
+    equivFullReadsAvoided: Math.round(tok / 1200),
+    estCostSavedUsd: {
+      deepseek: Number(((tok / 1_000_000) * 0.28).toFixed(4)),
+      standard: Number(((tok / 1_000_000) * 3.0).toFixed(4)),
+    },
+  };
+}
+
+function buildTimelineBuckets(events, numBuckets = 12) {
+  if (!events.length) {
+    return Array.from({ length: numBuckets }, (_, i) => ({
+      label: `#${i + 1}`,
+      events: 0,
+      tokensSaved: 0,
+      guards: 0,
+      searches: 0,
+      memory: 0,
+    }));
+  }
+  const times = events.map((e) => Date.parse(e.ts) || 0);
+  const minT = Math.min(...times);
+  const maxT = Math.max(...times);
+  const span = maxT - minT;
+  const useTime = span >= 1000;
+
+  const buckets = Array.from({ length: numBuckets }, (_, idx) => {
+    let label = `#${idx + 1}`;
+    if (useTime) {
+      const bt = new Date(minT + ((idx + 0.5) * span) / numBuckets);
+      label = bt.toISOString().slice(11, 16);
+    }
+    return { label, events: 0, tokensSaved: 0, guards: 0, searches: 0, memory: 0 };
+  });
+
+  events.forEach((ev, idx) => {
+    let bIdx;
+    if (useTime) {
+      const t = Date.parse(ev.ts) || minT;
+      bIdx = Math.min(numBuckets - 1, Math.floor(((t - minT) / span) * numBuckets));
+    } else {
+      bIdx = Math.min(numBuckets - 1, Math.floor((idx / events.length) * numBuckets));
+    }
+    const b = buckets[Math.max(0, bIdx)];
+    b.events += 1;
+    b.tokensSaved += Number(ev.tokensSavedEst || 0);
+    if (ev.event.startsWith("read_guard") || ev.event === "rtk_rewrite") b.guards += 1;
+    else if (ev.event === "search_code" || ev.event === "code_hints" || ev.event === "get_symbol") b.searches += 1;
+    else if (ev.event.includes("memory") || ev.event === "session_start" || ev.event === "get_repo_context") b.memory += 1;
+  });
+
+  return buckets;
+}
+
+export function readTelemetry({ sessionId = "", limit = 300 } = {}) {
+  const all = readAllEvents();
+  const now = Date.now();
+
+  const sessMap = new Map();
+  for (const ev of all) {
+    const key = `${ev.platform || "unknown"}:${ev.sessionId || "default"}`;
+    let s = sessMap.get(key);
+    if (!s) {
+      s = {
+        key,
+        sessionId: ev.sessionId || "default",
+        platform: ev.platform || "unknown",
+        repoId: ev.repoId || "",
+        startedAt: ev.ts,
+        lastEventAt: ev.ts,
+        active: false,
+        eventCount: 0,
+        tokensSavedEst: 0,
+        readBlocks: 0,
+        rtkRewrites: 0,
+        hintsInjected: 0,
+        memoryOps: 0,
+        searchOps: 0,
+        indexOps: 0,
+        _latSum: 0,
+        _latCnt: 0,
+      };
+      sessMap.set(key, s);
+    }
+    if (ev.ts < s.startedAt) s.startedAt = ev.ts;
+    if (ev.ts > s.lastEventAt) {
+      s.lastEventAt = ev.ts;
+      if (ev.repoId) s.repoId = ev.repoId;
+    }
+    s.eventCount += 1;
+    s.tokensSavedEst += Number(ev.tokensSavedEst || 0);
+    if (ev.event === "read_guard_large" || ev.event === "read_guard_dup") s.readBlocks += 1;
+    if (ev.event === "rtk_rewrite") s.rtkRewrites += 1;
+    if (ev.event === "code_hints") s.hintsInjected += 1;
+    if (ev.event === "save_memory" || ev.event === "search_memory") s.memoryOps += 1;
+    if (ev.event === "search_code" || ev.event === "get_symbol") s.searchOps += 1;
+    if (ev.event === "index_repo" || ev.event === "index_file") s.indexOps += 1;
+    if (ev.latencyMs > 0) {
+      s._latSum += Number(ev.latencyMs);
+      s._latCnt += 1;
+    }
+  }
+
+  const sessions = [...sessMap.values()]
+    .map((s) => ({
+      key: s.key,
+      sessionId: s.sessionId,
+      platform: s.platform,
+      repoId: s.repoId,
+      startedAt: s.startedAt,
+      lastEventAt: s.lastEventAt,
+      active: now - (Date.parse(s.lastEventAt) || 0) <= ACTIVE_WINDOW_MS,
+      eventCount: s.eventCount,
+      tokensSavedEst: s.tokensSavedEst,
+      readBlocks: s.readBlocks,
+      rtkRewrites: s.rtkRewrites,
+      hintsInjected: s.hintsInjected,
+      memoryOps: s.memoryOps,
+      searchOps: s.searchOps,
+      indexOps: s.indexOps,
+      avgLatencyMs: s._latCnt ? Math.round(s._latSum / s._latCnt) : 0,
+    }))
+    .sort((a, b) => String(b.lastEventAt).localeCompare(String(a.lastEventAt)));
+
+  const filterKey = String(sessionId || "").trim();
+  const scoped = filterKey
+    ? all.filter((e) => e.sessionId === filterKey || `${e.platform}:${e.sessionId}` === filterKey)
+    : all;
+
+  const summary = {
+    totalEvents: scoped.length,
+    tokensSavedEst: 0,
+    readBlocksDup: 0,
+    readBlocksLarge: 0,
+    rtkRewrites: 0,
+    hintsInjected: 0,
+    symbolSlices: 0,
+    searches: 0,
+    memoriesSaved: 0,
+    memoriesRecalled: 0,
+    filesIndexed: 0,
+    avgLatencyMs: 0,
+    errorCount: 0,
+  };
+
+  const catTotals = {
+    guard_large: 0,
+    guard_dup: 0,
+    symbol_slice: 0,
+    hints: 0,
+    rtk: 0,
+    other: 0,
+  };
+
+  const opMap = new Map();
+  let latSum = 0;
+  let latCnt = 0;
+
+  for (const ev of scoped) {
+    const tok = Number(ev.tokensSavedEst || 0);
+    summary.tokensSavedEst += tok;
+    if (ev.ok === false) summary.errorCount += 1;
+    if (ev.latencyMs > 0) {
+      latSum += Number(ev.latencyMs);
+      latCnt += 1;
+    }
+
+    switch (ev.event) {
+      case "read_guard_dup":
+        summary.readBlocksDup += 1;
+        break;
+      case "read_guard_large":
+        summary.readBlocksLarge += 1;
+        break;
+      case "rtk_rewrite":
+        summary.rtkRewrites += 1;
+        break;
+      case "code_hints":
+        summary.hintsInjected += 1;
+        break;
+      case "get_symbol":
+        summary.symbolSlices += 1;
+        break;
+      case "search_code":
+        summary.searches += 1;
+        break;
+      case "save_memory":
+        summary.memoriesSaved += 1;
+        break;
+      case "search_memory":
+      case "get_repo_context":
+      case "session_start":
+        summary.memoriesRecalled += 1;
+        break;
+      case "index_repo":
+      case "index_file":
+        summary.filesIndexed += 1;
+        break;
+    }
+
+    const cat = categoryForEvent(ev.event);
+    if (cat in catTotals) catTotals[cat] += tok;
+
+    let op = opMap.get(ev.event);
+    if (!op) {
+      op = { event: ev.event, count: 0, _latSum: 0, _latCnt: 0, tokensSavedEst: 0 };
+      opMap.set(ev.event, op);
+    }
+    op.count += 1;
+    op.tokensSavedEst += tok;
+    if (ev.latencyMs > 0) {
+      op._latSum += Number(ev.latencyMs);
+      op._latCnt += 1;
+    }
+  }
+
+  summary.avgLatencyMs = latCnt ? Math.round(latSum / latCnt) : 0;
+  Object.assign(summary, savingsMeta(summary.tokensSavedEst));
+
+  const byPlatform = {};
+  let lifetimeTokens = 0;
+  for (const ev of all) {
+    const tok = Number(ev.tokensSavedEst || 0);
+    lifetimeTokens += tok;
+    const p = String(ev.platform || "unknown");
+    byPlatform[p] = (byPlatform[p] || 0) + tok;
+  }
+  const lifetime = {
+    tokensSavedEst: lifetimeTokens,
+    totalEvents: all.length,
+    sessionCount: sessions.length,
+    activeSessions: sessions.filter((s) => s.active).length,
+    avgTokensSavedPerSession: sessions.length ? Math.round(lifetimeTokens / sessions.length) : 0,
+    ...savingsMeta(lifetimeTokens),
+    byPlatform,
+  };
+
+  const currentSession = filterKey
+    ? sessions.find((s) => s.key === filterKey || s.sessionId === filterKey) || null
+    : null;
+
+  const savingsBreakdown = [
+    { key: "guard_large", label: "Read Guard (Large)", tokens: catTotals.guard_large, color: "#4f8cff" },
+    { key: "guard_dup", label: "Read Guard (Duplicate)", tokens: catTotals.guard_dup, color: "#22c55e" },
+    { key: "symbol_slice", label: "AST Search & Slicing", tokens: catTotals.symbol_slice, color: "#a855f7" },
+    { key: "hints", label: "Memory & Code Briefs", tokens: catTotals.hints, color: "#f59e0b" },
+    { key: "rtk", label: "RTK Compression", tokens: catTotals.rtk, color: "#06b6d4" },
+  ];
+  if (catTotals.other > 0) {
+    savingsBreakdown.push({ key: "other", label: "Other Savings", tokens: catTotals.other, color: "#94a3b8" });
+  }
+
+  const opStats = [...opMap.values()]
+    .map((o) => ({
+      event: o.event,
+      count: o.count,
+      avgLatencyMs: o._latCnt ? Math.round(o._latSum / o._latCnt) : 0,
+      tokensSavedEst: o.tokensSavedEst,
+    }))
+    .sort((a, b) => b.count - a.count);
+
+  const timeline = buildTimelineBuckets(scoped, 12);
+  const recentEvents = [...scoped].reverse().slice(0, Math.max(1, Math.min(Number(limit) || 300, 500)));
+
+  return {
+    sessions,
+    currentSession,
+    lifetime,
+    summary,
+    savingsBreakdown,
+    timeline,
+    opStats,
+    recentEvents,
+  };
+}
