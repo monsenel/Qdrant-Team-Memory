@@ -10,6 +10,8 @@ import { fileURLToPath } from "node:url";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const AGY_ROOT = path.join(ROOT, "packages", "agyqdrant-teamMemory");
 const CODEX_ROOT = path.join(ROOT, "packages", "codexqdrant-teamMemory");
+const OPENCODE_ROOT = path.join(ROOT, "packages", "opencodeqdrant-teamMemory");
+const ZCODE_ROOT = path.join(ROOT, "packages", "zcodeqdrant-teamMemory");
 const DSH_SRC = path.join(ROOT, "packages", "dshqdrant-teamMemory");
 
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), "coderag-suite-"));
@@ -589,5 +591,147 @@ describe("Hooks, Telemetry, MCP & DSH Plugin", () => {
     });
     assert.equal(lsp.status, 0);
     assert.ok(lsp.stdout.startsWith("Content-Length:"));
+  });
+
+  it("loads OpenCode v2 plugin hooks, enforces Read Guard allowlist, and serves MCP", async () => {
+    const { default: ocPlugin } = await import(
+      path.join(OPENCODE_ROOT, "plugin", "opencodeqdrant-teamMemory.js")
+    );
+    const hooks = {};
+    const ocDir = path.join(TMP, "oc-allowed");
+    const ocUnallowed = path.join(TMP, "oc-unallowed");
+    fs.mkdirSync(ocDir, { recursive: true });
+    fs.mkdirSync(ocUnallowed, { recursive: true });
+    addPolicyRule(ocDir, false);
+
+    const bigText = Array.from({ length: 440 }, (_, i) => `export function fn${i}() { return ${i}; }`).join("\n");
+    const allowedBig = path.join(ocDir, "big.js");
+    const unallowedBig = path.join(ocUnallowed, "big.js");
+    fs.writeFileSync(allowedBig, bigText, "utf8");
+    fs.writeFileSync(unallowedBig, bigText, "utf8");
+
+    await ocPlugin.setup({
+      location: { directory: ocDir },
+      tool: {
+        async hook(name, fn) {
+          hooks[name] = fn;
+        },
+      },
+    });
+    assert.equal(typeof hooks["execute.before"], "function");
+    assert.equal(typeof hooks["execute.after"], "function");
+
+    hooks["execute.before"]({ tool: "read", input: { filePath: unallowedBig }, sessionID: "oc-s1" });
+
+    assert.throws(
+      () => hooks["execute.before"]({ tool: "read", input: { filePath: allowedBig }, sessionID: "oc-s1" }),
+      /Large unbounded read/
+    );
+    hooks["execute.before"]({ tool: "read", input: { filePath: allowedBig }, sessionID: "oc-s1" });
+
+    const req1 = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" });
+    const req2 = JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" });
+    const ocMcp = spawnSync(process.execPath, [path.join(OPENCODE_ROOT, "bin", "mcp-server.mjs")], {
+      input: `${req1}\n${req2}\n`,
+      encoding: "utf8",
+      env: { ...process.env, OPENCODE_TM_NO_UI_SERVER: "1", QDRANT_TEAM_MEMORY_CONFIG_DIR: CFG_DIR, QDRANT_TEAM_MEMORY_CACHE_DIR: CACHE_DIR },
+    });
+    assert.equal(ocMcp.status, 0);
+    const msgs = ocMcp.stdout.trim().split("\n").map((l) => JSON.parse(l));
+    assert.equal(msgs[1].result.tools.length, 7);
+  });
+
+  it("supports ZCode MCP, strict hook JSON, install/uninstall, and dashboard zcode badge", async () => {
+    // 1. Dashboard HTML includes zcode and opencode platform badges
+    const { renderConfigUiHtml } = await import(path.join(AGY_ROOT, "core", "config-ui-html.js"));
+    const html = renderConfigUiHtml("test-ui");
+    assert.match(html, /\.pbadge\.zcode\b/);
+    assert.match(html, /\.pbadge\.opencode\b/);
+
+    // 2. ZCode MCP server responds to initialize + tools/list
+    const req1 = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" });
+    const req2 = JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" });
+    const zMcp = spawnSync(process.execPath, [path.join(ZCODE_ROOT, "bin", "mcp-server.mjs")], {
+      input: `${req1}\n${req2}\n`,
+      encoding: "utf8",
+      env: { ...process.env, ZCODE_TM_NO_UI_SERVER: "1", QDRANT_TEAM_MEMORY_CONFIG_DIR: CFG_DIR, QDRANT_TEAM_MEMORY_CACHE_DIR: CACHE_DIR },
+    });
+    assert.equal(zMcp.status, 0);
+    const msgs = zMcp.stdout.trim().split("\n").map((l) => JSON.parse(l));
+    assert.equal(msgs[1].result.tools.length, 7);
+
+    // 3. ZCode PreToolUse Read Guard emits strict hookSpecificOutput (no extra top-level keys)
+    const zRepo = path.join(TMP, "zcode-repo");
+    fs.mkdirSync(zRepo, { recursive: true });
+    addPolicyRule(zRepo, false);
+    const bigFile = path.join(zRepo, "big.js");
+    fs.writeFileSync(
+      bigFile,
+      Array.from({ length: 430 }, (_, i) => `export function zf${i}() { return ${i}; }`).join("\n"),
+      "utf8"
+    );
+    const zGuard1 = spawnSync(process.execPath, [path.join(ZCODE_ROOT, "scripts", "pre_tool_use.mjs")], {
+      input: JSON.stringify({
+        session_id: "z-s1",
+        cwd: zRepo,
+        tool_name: "Read",
+        tool_input: { file_path: bigFile },
+      }),
+      encoding: "utf8",
+      env: { ...process.env, QDRANT_TEAM_MEMORY_CONFIG_DIR: CFG_DIR, QDRANT_TEAM_MEMORY_CACHE_DIR: CACHE_DIR },
+    });
+    assert.equal(zGuard1.status, 0);
+    const out1 = JSON.parse(zGuard1.stdout);
+    assert.deepEqual(Object.keys(out1), ["hookSpecificOutput"]);
+    assert.equal(out1.hookSpecificOutput.hookEventName, "PreToolUse");
+    assert.equal(out1.hookSpecificOutput.permissionDecision, "deny");
+
+    // Second retry passes with empty stdout (strict schema no-op)
+    const zGuard2 = spawnSync(process.execPath, [path.join(ZCODE_ROOT, "scripts", "pre_tool_use.mjs")], {
+      input: JSON.stringify({
+        session_id: "z-s1",
+        cwd: zRepo,
+        tool_name: "Read",
+        tool_input: { file_path: bigFile },
+      }),
+      encoding: "utf8",
+      env: { ...process.env, QDRANT_TEAM_MEMORY_CONFIG_DIR: CFG_DIR, QDRANT_TEAM_MEMORY_CACHE_DIR: CACHE_DIR },
+    });
+    assert.equal(zGuard2.status, 0);
+    assert.equal(zGuard2.stdout.trim(), "");
+
+    // 4. ZCode install.sh and uninstall.sh preserve existing ZCODE_HOME state
+    const fakeZcode = path.join(TMP, "fake-zcode-home");
+    fs.mkdirSync(path.join(fakeZcode, "cli"), { recursive: true });
+    fs.writeFileSync(
+      path.join(fakeZcode, "cli", "config.json"),
+      JSON.stringify({ plugins: { enabledPlugins: { "existing@official": true } } }, null, 2) + "\n",
+      "utf8"
+    );
+    fs.writeFileSync(path.join(fakeZcode, "AGENTS.md"), "# Existing ZCode Rules\n", "utf8");
+
+    const inst = spawnSync("bash", [path.join(ZCODE_ROOT, "install.sh")], {
+      encoding: "utf8",
+      env: { ...process.env, ZCODE_HOME: fakeZcode, QDRANT_TEAM_MEMORY_CONFIG_DIR: CFG_DIR },
+    });
+    assert.equal(inst.status, 0, inst.stderr);
+    const afterInst = JSON.parse(fs.readFileSync(path.join(fakeZcode, "cli", "config.json"), "utf8"));
+    assert.equal(afterInst.plugins.enabledPlugins["existing@official"], true);
+    assert.equal(afterInst.mcp.servers["zcodeqdrant-teammemory"].type, "stdio");
+    assert.equal(afterInst.hooks.enabled, true);
+    assert.ok(Array.isArray(afterInst.hooks.events.PreToolUse));
+    assert.match(fs.readFileSync(path.join(fakeZcode, "AGENTS.md"), "utf8"), /Existing ZCode Rules/);
+    assert.match(fs.readFileSync(path.join(fakeZcode, "AGENTS.md"), "utf8"), /zcodeqdrant-teamMemory/);
+
+    const uninst = spawnSync("bash", [path.join(fakeZcode, "qdrant-team-memory", "uninstall.sh")], {
+      encoding: "utf8",
+      env: { ...process.env, ZCODE_HOME: fakeZcode },
+    });
+    assert.equal(uninst.status, 0, uninst.stderr);
+    const afterUninst = JSON.parse(fs.readFileSync(path.join(fakeZcode, "cli", "config.json"), "utf8"));
+    assert.equal(afterUninst.plugins.enabledPlugins["existing@official"], true);
+    assert.equal(afterUninst.mcp, undefined);
+    assert.equal(afterUninst.hooks, undefined);
+    assert.equal(fs.readFileSync(path.join(fakeZcode, "AGENTS.md"), "utf8").trim(), "# Existing ZCode Rules");
   });
 });

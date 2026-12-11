@@ -30,6 +30,8 @@ jobs:
           for (const file of [
             'packages/agyqdrant-teamMemory/plugin.json',
             'packages/codexqdrant-teamMemory/.codex-plugin/plugin.json',
+            'packages/opencodeqdrant-teamMemory/package.json',
+            'packages/zcodeqdrant-teamMemory/.zcode-plugin/plugin.json',
             'packages/dshqdrant-teamMemory/package.json',
           ]) {
             const { version } = JSON.parse(readFileSync(file, 'utf8'));
@@ -50,11 +52,11 @@ jobs:
         run: |
           gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/*.tgz dist/*.zip dist/SHA256SUMS \
             --verify-tag --title "Qdrant Team Memory $GITHUB_REF_NAME" --notes-file - <<'EOF_NOTES'
-          Installable Qdrant Team Memory packages for Codex, Antigravity, and DeepSeek Harness.
+          Installable Qdrant Team Memory packages for Codex, Antigravity, OpenCode, ZCode, and DeepSeek Harness.
 
-          - **Codex and Antigravity** — download the matching `.tar.gz` or `.zip` file, extract it, and run the included installer.
+          - **Codex, Antigravity, OpenCode, and ZCode** — download the matching `.tar.gz` or `.zip` file, extract it, and run the included installer.
           - **DeepSeek Harness** — download the `.tgz` plugin package, or use the ZIP that also includes the English and Persian installation guides.
-          - **SHA256SUMS** — contains the checksums for all six archives.
+          - **SHA256SUMS** — contains the checksums for all release archives.
 
           [Installation instructions](https://github.com/pouyaSamie/Qdrant-Team-Memory/blob/main/dist/README.md)
           EOF_NOTES

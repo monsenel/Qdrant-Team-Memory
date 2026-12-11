@@ -1,15 +1,17 @@
 # Qdrant Team Memory
 
-Qdrant-backed plugins that give Codex, Antigravity, and DeepSeek Harness shared project memory and semantic code search across sessions.
+Qdrant-backed plugins that give Codex, Antigravity, OpenCode, ZCode, and DeepSeek Harness shared project memory and semantic code search across sessions.
 
 ## Install
 
-You need Node.js 20 or later, your harness, and a running [Qdrant instance](https://qdrant.tech/documentation/quickstart/). On the same machine, the three plugins share their Qdrant settings and workspace allowlist.
+You need Node.js 20 or later, your harness, and a running [Qdrant instance](https://qdrant.tech/documentation/quickstart/) (or run `docker compose up -d` using the included [docker-compose.yml](docker-compose.yml)). On the same machine, all five plugins share their Qdrant settings and workspace allowlist.
 
 | Harness | Download or install | Setup guide |
 | --- | --- | --- |
 | Codex | [Codex archive](https://github.com/pouyaSamie/Qdrant-Team-Memory/releases/latest) or the marketplace catalog below | [Codex guide](packages/codexqdrant-teamMemory/README.md) |
 | Antigravity | [Antigravity archive](https://github.com/pouyaSamie/Qdrant-Team-Memory/releases/latest) | [Antigravity guide](packages/agyqdrant-teamMemory/README.md) |
+| OpenCode | [OpenCode archive](https://github.com/pouyaSamie/Qdrant-Team-Memory/releases/latest) | [OpenCode guide](packages/opencodeqdrant-teamMemory/README.md) |
+| ZCode | [ZCode archive](https://github.com/pouyaSamie/Qdrant-Team-Memory/releases/latest) | [ZCode guide](packages/zcodeqdrant-teamMemory/README.md) |
 | DeepSeek Harness | [npm package](https://www.npmjs.com/package/dshqdrant-teammemory) or [release archive](https://github.com/pouyaSamie/Qdrant-Team-Memory/releases/latest) | [DeepSeek Harness guide](packages/dshqdrant-teamMemory/README.md) |
 
 For Codex, add the GitHub-backed catalog and install the plugin:
