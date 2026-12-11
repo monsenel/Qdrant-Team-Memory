@@ -75,6 +75,8 @@ export function renderConfigUiHtml(title = "agyqdrant-teamMemory") {
   .pbadge.dsh { background: rgba(79,140,255,0.22); color: #93c5fd; }
   .pbadge.antigravity { background: rgba(168,85,247,0.22); color: #d8b4fe; }
   .pbadge.codex { background: rgba(34,197,94,0.22); color: #86efac; }
+  .pbadge.opencode { background: rgba(249,115,22,0.22); color: #fdba74; }
+  .pbadge.zcode { background: rgba(6,182,212,0.22); color: #67e8f9; }
   .bar-row { display: grid; grid-template-columns: 140px 1fr 90px; gap: 10px; align-items: center; margin-bottom: 8px; font-size: 12px; }
   .bar-track { height: 8px; background: rgba(255,255,255,0.06); border-radius: 99px; overflow: hidden; }
   .bar-fill { height: 100%; border-radius: 99px; background: linear-gradient(90deg, var(--accent), var(--purple)); }
