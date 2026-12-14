@@ -1,16 +1,21 @@
-// opencodeqdrant-teamMemory plugin for OpenCode v2 (setup) and v1 (server).
-// Provides Read Guard, optional RTK shell compression, automatic background
-// repository & post-edit Qdrant indexing, and shared live session telemetry.
-import { execFileSync, spawn } from "node:child_process";
+// opencodeqdrant-teamMemory plugin for OpenCode v2 (server) and v2-setup fallback.
+// Provides Read & Bash File-Dump Guard, in-process embedded RTK output compression,
+// cache-safe chat.message brief/hints/handoff nudges, background Qdrant indexing, and telemetry.
+import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { buildFileSkeleton } from "../core/chunker.js";
+import { compressCommandOutput, extractBashReadTarget } from "../core/compressor.js";
 import { expandUser, isPathAllowed, loadConfig } from "../core/config.js";
-import { computeRepoId, resolveRepoRoot } from "../core/store.js";
+import {
+  buildCompactBrief,
+  buildDeduplicatedHints,
+  computeRepoId,
+  resolveRepoRoot,
+} from "../core/store.js";
 import { recordEvent } from "../core/telemetry.js";
 
 const PLUGIN_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -19,39 +24,6 @@ const BG_INDEX_SCRIPT = path.join(PLUGIN_DIR, "bin", "bg-index.mjs");
 const READ_WINDOW = 12;
 const LARGE_LINE_THRESHOLD = 400;
 const MAX_READ_BYTES = 2 * 1024 * 1024;
-const UNSAFE_TOKENS = ["|", "||", ";", ">", "<", "$(", "`", "\n"];
-const SAFE_CD_RE = /^cd\s+[^;&|`$()<>]+$/;
-const ALLOW_PREFIXES = [
-  "git status",
-  "git diff",
-  "git log",
-  "git show",
-  "pytest",
-  "vitest",
-  "jest",
-  "playwright",
-  "tsc",
-  "eslint",
-  "ruff",
-  "mypy",
-  "cargo test",
-  "cargo check",
-  "cargo build",
-  "npm --prefix",
-  "npm test",
-  "npm run test",
-  "npm run typecheck",
-  "npm run check",
-  "npm run lint",
-  "npm run build",
-  "npx vitest",
-  "npx playwright",
-  "npx tsc",
-  "npx eslint",
-  "pnpm test",
-  "docker ps",
-  "docker logs",
-];
 
 const locationHash = [...import.meta.url].reduce(
   (h, ch) => (Math.imul(h, 31) + ch.charCodeAt(0)) >>> 0,
@@ -60,40 +32,25 @@ const locationHash = [...import.meta.url].reduce(
 const sessionStates = (globalThis.__opencodeQdrantTmSessions ??= new Map());
 const indexedSessions = (globalThis.__opencodeQdrantTmIndexed ??= new Set());
 
-function findRtk() {
-  for (const d of (process.env.PATH || "").split(path.delimiter).filter(Boolean)) {
-    const candidate = path.join(d, "rtk");
-    try {
-      fs.accessSync(candidate, fs.constants.X_OK);
-      if (fs.statSync(candidate).isFile()) return candidate;
-    } catch {
-      // continue
+function getSessionState(sessionKey) {
+  let st = sessionStates.get(sessionKey);
+  if (!st) {
+    if (sessionStates.size >= 50) {
+      const oldestKey = sessionStates.keys().next().value;
+      if (oldestKey !== undefined) sessionStates.delete(oldestKey);
     }
+    st = {
+      step: 0,
+      reads: new Map(),
+      largeWarned: new Set(),
+      briefSent: false,
+      recentHintTurns: [],
+      totalSteps: 0,
+      lastNudgeStep: 0,
+    };
+    sessionStates.set(sessionKey, st);
   }
-  const local = path.join(os.homedir(), ".local", "bin", "rtk");
-  try {
-    fs.accessSync(local, fs.constants.X_OK);
-    if (fs.statSync(local).isFile()) return local;
-  } catch {
-    // not installed
-  }
-  return null;
-}
-
-function isSafeAllowlisted(cmd) {
-  if (!cmd || cmd.includes("RTK_BYPASS=1")) return false;
-  if (UNSAFE_TOKENS.some((t) => cmd.includes(t))) return false;
-  const segments = cmd.split("&&").map((s) => s.trim());
-  if (segments.some((s) => !s || s.startsWith("rtk "))) return false;
-  let hasAllowed = false;
-  for (const seg of segments) {
-    if (ALLOW_PREFIXES.some((p) => seg === p || seg.startsWith(p + " "))) {
-      hasAllowed = true;
-      continue;
-    }
-    if (!SAFE_CD_RE.test(seg)) return false;
-  }
-  return hasAllowed;
+  return st;
 }
 
 function getFileSha1(filePath) {
@@ -111,7 +68,10 @@ function getFileSha1(filePath) {
 function spawnBgIndex(mode, repoPath, filePath, sessionId) {
   try {
     if (!fs.existsSync(BG_INDEX_SCRIPT)) return;
-    const args = mode === "file" ? [BG_INDEX_SCRIPT, "file", repoPath, filePath] : [BG_INDEX_SCRIPT, "repo", repoPath];
+    const args =
+      mode === "file"
+        ? [BG_INDEX_SCRIPT, "file", repoPath, filePath]
+        : [BG_INDEX_SCRIPT, "repo", repoPath];
     const child = spawn(process.execPath, args, {
       detached: true,
       stdio: "ignore",
@@ -150,151 +110,145 @@ function handleBeforeTool(toolName, args, directory, sessionKey) {
   const cfg = loadConfig();
   maybeQueueInitialRepoIndex(sessionKey, directory, cfg);
 
-  // 1. Optional RTK shell compression
-  if (/^(shell|bash)$/i.test(toolName) && cfg.hooks.rtkRewrite && typeof args?.command === "string") {
-    const cmd = args.command.trim();
-    if (isSafeAllowlisted(cmd)) {
-      const rtkBin = findRtk();
-      if (rtkBin) {
-        let rewritten = "";
-        let status = 1;
-        try {
-          rewritten = execFileSync(rtkBin, ["rewrite", "--", cmd], {
-            encoding: "utf8",
-            timeout: 1000,
-            stdio: ["ignore", "pipe", "ignore"],
-          }).trim();
-          status = 0;
-        } catch (err) {
-          status = err?.status ?? 1;
-          rewritten = String(err?.stdout || "").trim();
-        }
-        if ((status === 0 || status === 3) && rewritten.includes("rtk ") && rewritten !== cmd) {
-          recordEvent({
-            platform: "opencode",
-            sessionId: sessionKey,
-            repoId: directory ? computeRepoId(resolveRepoRoot(directory)) : "",
-            event: "rtk_rewrite",
-            tokensSavedEst: 350,
-            detail: `${cmd.slice(0, 60)} -> ${rewritten.slice(0, 60)}`,
-            ok: true,
-          });
-          return { modifiedArgs: { ...args, command: rewritten } };
-        }
-      }
-    }
+  const st = getSessionState(sessionKey);
+  st.totalSteps += 1;
+
+  if (!cfg.hooks.readGuard) return null;
+
+  const baseDir = directory || process.cwd();
+  let filePath = "";
+  let isBounded = false;
+  let isBash = false;
+
+  if (/^(read|read_file)$/i.test(toolName)) {
+    const rawFile = String(args?.filePath || args?.file_path || args?.path || "").trim();
+    if (!rawFile) return null;
+    const expanded = expandUser(rawFile);
+    filePath = path.isAbsolute(expanded) ? expanded : path.resolve(baseDir, expanded);
+    const offset = args?.offset;
+    const limit = args?.limit;
+    isBounded = offset !== undefined && limit !== undefined && Number(limit) > 0;
+  } else if (/^(shell|bash)$/i.test(toolName) && cfg.hooks.bashReadGuard) {
+    const cmd = String(args?.command || args?.cmd || "").trim();
+    const target = extractBashReadTarget(cmd, baseDir);
+    if (!target || target.bounded) return null;
+    filePath = target.filePath;
+    isBounded = false;
+    isBash = true;
+  } else {
     return null;
   }
 
-  // 2. Read Guard (duplicate unchanged reads & oversized unbounded reads)
-  if (/^(read|read_file)$/i.test(toolName) && cfg.hooks.readGuard) {
-    const rawFile = String(args?.filePath || args?.file_path || args?.path || "").trim();
-    if (!rawFile) return null;
-    const baseDir = directory || process.cwd();
-    const absPath = path.isAbsolute(expandUser(rawFile))
-      ? expandUser(rawFile)
-      : path.resolve(baseDir, expandUser(rawFile));
+  let resolved;
+  let stat;
+  try {
+    resolved = fs.realpathSync(filePath);
+    stat = fs.statSync(resolved);
+    if (!stat.isFile()) return null;
+  } catch {
+    return null;
+  }
 
-    let resolved;
-    let stat;
-    try {
-      resolved = fs.realpathSync(absPath);
-      stat = fs.statSync(resolved);
-      if (!stat.isFile()) return null;
-    } catch {
-      return null;
+  if (!isPathAllowed(resolved).allowed) return null;
+
+  st.step += 1;
+  const sha1 = getFileSha1(resolved);
+
+  if (!isBounded && sha1) {
+    const repoId = computeRepoId(resolveRepoRoot(directory || path.dirname(resolved)));
+    const prev = st.reads.get(resolved);
+    if (prev && prev.sha1 === sha1 && st.step - prev.step <= READ_WINDOW) {
+      st.reads.delete(resolved);
+      recordEvent({
+        platform: "opencode",
+        sessionId: sessionKey,
+        repoId,
+        event: isBash ? "bash_read_guard_dup" : "read_guard_dup",
+        tokensSavedEst: Math.max(200, Math.round(stat.size / 4)),
+        detail: `${path.basename(resolved)} (unchanged since step ${prev.step})`,
+        ok: true,
+      });
+      throw new Error(
+        `Blocked duplicate unchanged read of ${path.basename(
+          resolved
+        )} (unchanged since step ${prev.step}). Reuse prior output, pass offset+limit, or call get_symbol (retrying is allowed).`
+      );
     }
 
-    if (!isPathAllowed(resolved).allowed) return null;
-
-    let st = sessionStates.get(sessionKey);
-    if (!st) {
-      if (sessionStates.size >= 50) {
-        const oldestKey = sessionStates.keys().next().value;
-        if (oldestKey !== undefined) sessionStates.delete(oldestKey);
-      }
-      st = { step: 0, reads: new Map(), largeWarned: new Set() };
-      sessionStates.set(sessionKey, st);
-    }
-    st.step += 1;
-
-    const offset = args?.offset;
-    const limit = args?.limit;
-    const isBounded = offset !== undefined && limit !== undefined && Number(limit) > 0;
-    const sha1 = getFileSha1(resolved);
-
-    if (!isBounded && sha1) {
-      const repoId = computeRepoId(resolveRepoRoot(directory || path.dirname(resolved)));
-      const prev = st.reads.get(resolved);
-      if (prev && prev.sha1 === sha1 && st.step - prev.step <= READ_WINDOW) {
-        st.reads.delete(resolved);
-        recordEvent({
-          platform: "opencode",
-          sessionId: sessionKey,
-          repoId,
-          event: "read_guard_dup",
-          tokensSavedEst: Math.max(200, Math.round(stat.size / 4)),
-          detail: `${path.basename(resolved)} (unchanged since step ${prev.step})`,
-          ok: true,
-        });
-        throw new Error(
-          `Blocked duplicate unchanged read of ${path.basename(
-            resolved
-          )} (unchanged since step ${prev.step}). Reuse prior output, pass offset+limit, or call get_symbol (retrying is allowed).`
-        );
-      }
-
-      if (stat.size <= MAX_READ_BYTES) {
-        const raw = fs.readFileSync(resolved);
-        if (!raw.subarray(0, 8192).includes(0)) {
-          const text = raw.toString("utf8");
-          const lineCount = text.split(/\r?\n/).length;
-          if (lineCount > LARGE_LINE_THRESHOLD) {
-            const warnKey = `${resolved}:${sha1}`;
-            if (!st.largeWarned.has(warnKey)) {
-              st.largeWarned.add(warnKey);
-              if (st.largeWarned.size > 80) {
-                st.largeWarned = new Set([...st.largeWarned].slice(-60));
-              }
-              let skel = buildFileSkeleton(path.basename(resolved), text);
-              if (skel.length > 1400 && skel.includes("## Symbols")) {
-                skel = skel.slice(skel.indexOf("## Symbols"), skel.indexOf("## Symbols") + 1400);
-              }
-              recordEvent({
-                platform: "opencode",
-                sessionId: sessionKey,
-                repoId,
-                event: "read_guard_large",
-                tokensSavedEst: Math.max(250, Math.round((text.length - skel.length) / 4)),
-                detail: `${path.basename(resolved)} (${lineCount} lines -> skeleton)`,
-                ok: true,
-              });
-              throw new Error(
-                `Large unbounded read (${lineCount} lines) of ${path.basename(
-                  resolved
-                )}. Use offset+limit or qdrant-teammemory get_symbol (retry once if full file is required):\n${skel}`
-              );
+    if (stat.size <= MAX_READ_BYTES) {
+      const raw = fs.readFileSync(resolved);
+      if (!raw.subarray(0, 8192).includes(0)) {
+        const text = raw.toString("utf8");
+        const lineCount = text.split(/\r?\n/).length;
+        if (lineCount > LARGE_LINE_THRESHOLD) {
+          const warnKey = `${resolved}:${sha1}`;
+          if (!st.largeWarned.has(warnKey)) {
+            st.largeWarned.add(warnKey);
+            if (st.largeWarned.size > 80) {
+              st.largeWarned = new Set([...st.largeWarned].slice(-60));
             }
+            let skel = buildFileSkeleton(path.basename(resolved), text);
+            if (skel.length > 1400 && skel.includes("## Symbols")) {
+              skel = skel.slice(skel.indexOf("## Symbols"), skel.indexOf("## Symbols") + 1400);
+            }
+            recordEvent({
+              platform: "opencode",
+              sessionId: sessionKey,
+              repoId,
+              event: isBash ? "bash_read_guard_large" : "read_guard_large",
+              tokensSavedEst: Math.max(250, Math.round((text.length - skel.length) / 4)),
+              detail: `${path.basename(resolved)} (${lineCount} lines -> skeleton)`,
+              ok: true,
+            });
+            throw new Error(
+              `Large unbounded read (${lineCount} lines) of ${path.basename(
+                resolved
+              )}. Use offset+limit or qdrant-teammemory get_symbol (retry once if full file is required):\n${skel}`
+            );
           }
         }
       }
+    }
 
-      st.reads.set(resolved, { step: st.step, sha1 });
-      if (st.reads.size > 80) {
-        const kept = [...st.reads.entries()]
-          .sort((a, b) => Number(a[1]?.step || 0) - Number(b[1]?.step || 0))
-          .slice(-60);
-        st.reads = new Map(kept);
-      }
+    st.reads.set(resolved, { step: st.step, sha1 });
+    if (st.reads.size > 80) {
+      const kept = [...st.reads.entries()]
+        .sort((a, b) => Number(a[1]?.step || 0) - Number(b[1]?.step || 0))
+        .slice(-60);
+      st.reads = new Map(kept);
     }
   }
 
   return null;
 }
 
-function handleAfterTool(toolName, args, directory, sessionKey) {
+function handleAfterTool(toolName, args, outputObj, directory, sessionKey) {
   try {
     const cfg = loadConfig();
+
+    if (
+      cfg.hooks.rtkRewrite &&
+      /^(shell|bash)$/i.test(toolName) &&
+      outputObj &&
+      typeof outputObj.output === "string"
+    ) {
+      const cmd = String(args?.command || args?.cmd || toolName);
+      const res = compressCommandOutput(cmd, outputObj.output);
+      if (res.compressed) {
+        outputObj.output = res.text;
+        const repoId = directory ? computeRepoId(resolveRepoRoot(directory)) : "";
+        recordEvent({
+          platform: "opencode",
+          sessionId: sessionKey,
+          repoId,
+          event: "rtk_compress",
+          tokensSavedEst: res.tokensSavedEst,
+          detail: `${res.mode}: ${cmd.slice(0, 48)} (${res.rawChars} -> ${res.outChars} chars)`,
+          ok: true,
+        });
+      }
+    }
+
     if (!cfg.hooks.postEditIndex) return;
     if (!/^(edit|write|patch|apply_patch|multiedit)$/i.test(toolName)) return;
 
@@ -322,10 +276,137 @@ function handleAfterTool(toolName, args, directory, sessionKey) {
   }
 }
 
+function extractUserPromptText(parts) {
+  if (!Array.isArray(parts)) return "";
+  return parts
+    .filter(
+      (p) =>
+        p &&
+        p.type === "text" &&
+        !p.synthetic &&
+        typeof p.text === "string" &&
+        !p.text.trimStart().startsWith("<system-reminder>")
+    )
+    .map((p) => p.text)
+    .join("\n")
+    .trim();
+}
+
+async function handleChatMessage(sessionKey, directory, output) {
+  try {
+    if (!output || !Array.isArray(output.parts)) return;
+    const cfg = loadConfig();
+    const st = getSessionState(sessionKey);
+    st.totalSteps += 1;
+
+    const meta = { platform: "opencode", sessionId: sessionKey };
+    const reminders = [];
+
+    if (directory && fs.existsSync(directory)) {
+      if (cfg.hooks.sessionBrief && !st.briefSent) {
+        st.briefSent = true;
+        try {
+          const brief = await Promise.race([
+            buildCompactBrief(directory, cfg, meta),
+            new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), 1500).unref()),
+          ]);
+          if (brief?.text) reminders.push(brief.text);
+        } catch {
+          // fail open
+        }
+      }
+
+      if (cfg.hooks.codeHints) {
+        const promptText = extractUserPromptText(output.parts);
+        if (promptText) {
+          try {
+            const hints = await Promise.race([
+              buildDeduplicatedHints(directory, promptText, st.recentHintTurns.flat(), cfg, meta),
+              new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), 1500).unref()),
+            ]);
+            if (hints?.text) {
+              st.recentHintTurns.push(hints.emittedKeys || []);
+              if (st.recentHintTurns.length > 5) {
+                st.recentHintTurns = st.recentHintTurns.slice(-5);
+              }
+              reminders.push(hints.text);
+            }
+          } catch {
+            // fail open
+          }
+        }
+      }
+    }
+
+    const threshold = Number(cfg.handoffNudgeSteps || 120);
+    if (
+      cfg.hooks.handoffNudge &&
+      st.totalSteps >= threshold &&
+      (st.lastNudgeStep === 0 || st.totalSteps - st.lastNudgeStep >= 60)
+    ) {
+      st.lastNudgeStep = st.totalSteps;
+      const repoId = directory && fs.existsSync(directory) ? computeRepoId(resolveRepoRoot(directory)) : "";
+      recordEvent({
+        ...meta,
+        repoId,
+        event: "handoff_nudge",
+        detail: `step ${st.totalSteps}`,
+        ok: true,
+      });
+      reminders.push(
+        `[team-memory] Long session (${st.totalSteps} steps). Save a concise handoff via save_memory(kind="handoff") and start a fresh session to avoid quadratic context cost.`
+      );
+    }
+
+    for (const r of reminders) {
+      output.parts.push({
+        type: "text",
+        text: `<system-reminder>\n${r}\n</system-reminder>`,
+        synthetic: true,
+      });
+    }
+  } catch {
+    // fail open
+  }
+}
+
 export default {
   id: `opencodeqdrant-teammemory-${locationHash.toString(16)}`,
 
-  // OpenCode v2 runtime
+  // OpenCode v2 runtime (PluginInput -> Hooks)
+  async server({ directory }) {
+    return {
+      "tool.execute.before": async (input, output) => {
+        const res = handleBeforeTool(
+          String(input?.tool || ""),
+          output?.args || {},
+          directory || process.cwd(),
+          String(input?.sessionID || directory || "opencode")
+        );
+        if (res?.modifiedArgs) {
+          output.args = res.modifiedArgs;
+        }
+      },
+      "tool.execute.after": async (input, output) => {
+        handleAfterTool(
+          String(input?.tool || ""),
+          output?.args || input?.args || {},
+          output,
+          directory || process.cwd(),
+          String(input?.sessionID || directory || "opencode")
+        );
+      },
+      "chat.message": async (input, output) => {
+        await handleChatMessage(
+          String(input?.sessionID || directory || "opencode"),
+          directory || process.cwd(),
+          output
+        );
+      },
+    };
+  },
+
+  // Legacy setup() runtime fallback
   async setup(ctx) {
     const getDir = () => ctx?.location?.directory || process.cwd();
 
@@ -346,35 +427,11 @@ export default {
         handleAfterTool(
           String(event?.tool || ""),
           event?.input || {},
+          event,
           getDir(),
           String(event?.sessionID || "opencode")
         );
       });
     }
-  },
-
-  // OpenCode v1 runtime fallback
-  async server({ directory }) {
-    return {
-      "tool.execute.before": async (input, output) => {
-        const res = handleBeforeTool(
-          String(input?.tool || ""),
-          output?.args || {},
-          directory || process.cwd(),
-          String(input?.sessionID || directory || "opencode")
-        );
-        if (res?.modifiedArgs) {
-          output.args = res.modifiedArgs;
-        }
-      },
-      "tool.execute.after": async (input, output) => {
-        handleAfterTool(
-          String(input?.tool || ""),
-          output?.args || input?.args || {},
-          directory || process.cwd(),
-          String(input?.sessionID || directory || "opencode")
-        );
-      },
-    };
   },
 };
