@@ -20,9 +20,13 @@ const jsonPath = path.join(cfgDir, "opencode.json");
 if (fs.existsSync(jsonPath)) {
   try {
     const cfg = JSON.parse(fs.readFileSync(jsonPath, "utf8"));
-    if (cfg?.mcp?.servers && "qdrant-teammemory" in cfg.mcp.servers) {
-      delete cfg.mcp.servers["qdrant-teammemory"];
-      if (Object.keys(cfg.mcp.servers).length === 0) delete cfg.mcp.servers;
+    if (cfg?.mcp) {
+      if ("qdrant-teammemory" in cfg.mcp) delete cfg.mcp["qdrant-teammemory"];
+      if (cfg.mcp.servers && "qdrant-teammemory" in cfg.mcp.servers) {
+        delete cfg.mcp.servers["qdrant-teammemory"];
+        if (Object.keys(cfg.mcp.servers).length === 0) delete cfg.mcp.servers;
+      }
+      if (Object.keys(cfg.mcp).length === 0) delete cfg.mcp;
     }
     fs.writeFileSync(jsonPath, JSON.stringify(cfg, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
   } catch {

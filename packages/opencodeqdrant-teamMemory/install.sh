@@ -36,7 +36,7 @@ rm -rf "$SKILLS_DIR/qdrant-team-memory-handoff" "$SKILLS_DIR/qdrant-team-memory-
 cp -a "$TARGET_DIR/skills/handoff" "$SKILLS_DIR/qdrant-team-memory-handoff"
 cp -a "$TARGET_DIR/skills/configure" "$SKILLS_DIR/qdrant-team-memory-configure"
 
-# 3. Back up opencode.json and register local MCP server (OpenCode v2 mcp.servers format)
+# 3. Back up opencode.json and register local MCP server (OpenCode mcp.servers format)
 node -e '
 const fs = require("fs");
 const path = require("path");
@@ -53,6 +53,7 @@ if (fs.existsSync(jsonPath)) {
   cfg = JSON.parse(raw);
 }
 if (!cfg.mcp || typeof cfg.mcp !== "object") cfg.mcp = {};
+if ("qdrant-teammemory" in cfg.mcp) delete cfg.mcp["qdrant-teammemory"];
 if (!cfg.mcp.servers || typeof cfg.mcp.servers !== "object") cfg.mcp.servers = {};
 cfg.mcp.servers["qdrant-teammemory"] = {
   type: "local",
@@ -90,12 +91,15 @@ if [ ! -f "$CONFIG_DIR/config.json" ]; then
   "openaiModel": "text-embedding-3-small",
   "embedDim": 1024,
   "configUiPort": 8769,
+  "handoffNudgeSteps": 120,
   "hooks": {
     "sessionBrief": true,
     "codeHints": true,
     "readGuard": true,
+    "bashReadGuard": true,
     "rtkRewrite": true,
-    "postEditIndex": true
+    "postEditIndex": true,
+    "handoffNudge": true
   }
 }
 JSON
