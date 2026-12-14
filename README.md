@@ -31,10 +31,18 @@ See the [archive installation guide](dist/README.md) for the filenames and comma
 
 ## Configure your workspace
 
-1. Reopen your harness. In Codex or Antigravity, open the dashboard at `http://127.0.0.1:8769` after the plugin starts. In DeepSeek Harness, open **Team Memory**.
+1. Reopen your harness. In Codex, Antigravity, OpenCode, or ZCode, open the dashboard at `http://127.0.0.1:8769` after the plugin starts. In DeepSeek Harness, open **Team Memory**.
 2. Under **Configuration**, enter your Qdrant endpoint and an API key if required. Test the connection and save.
 3. Under **Allowlist**, add the project folder you want to index. Adding a parent folder includes its subfolders. Use an exclude rule to omit a subfolder.
 4. Open an allowlisted project. Try asking the assistant to find a function or recall a project decision.
+
+> **OpenCode CLI & OpenCode Desktop UI upgrades:** Both OpenCode CLI (`~/.opencode/bin/`) and OpenCode Desktop UI (`~/.config/ai.opencode.desktop/`) keep their own binaries separate from user configuration in `~/.config/opencode/` and `~/.config/qdrant-team-memory/`. Upgrading or installing OpenCode UI/CLI preserves the plugin, MCP registration, and allowlist automatically.
+
+## Token-efficiency & guardrails
+
+- **Embedded RTK-style output compression:** Zero-dependency pure-JS compressor strips ANSI/progress noise, collapses passing test output while preserving failures/stack traces, trims verbose diffs/listings, and caps oversized command output (`RTK_BYPASS=1` returns raw output). Runs in-process on DeepSeek Harness and OpenCode, and via `tm-compress.mjs` fallback (alongside external `rtk` when installed) on Antigravity and Codex.
+- **Read & Bash file-dump guard:** Catches duplicate unchanged full reads and unbounded reads (`read` plus shell `cat`/`nl`/`head`/`tail`/`sed`) on >400-line allowlisted files, returning a compact AST skeleton and steering to `get_symbol` or bounded slices (retrying once is allowed).
+- **Cache-safe context & handoffs:** Injects ≤400-character startup briefs, ≤320-character deduplicated code hints, and long-session handoff nudges without mutating system prompts.
 
 ## Data handling
 
@@ -57,4 +65,4 @@ The canonical implementation lives in `packages/shared-core/`. The packaging scr
 
 ## Publish a release
 
-Set the new version in the three plugin manifests and push a matching `vX.Y.Z` tag. The release workflow runs the tests, builds the GitHub release archives, and publishes the DeepSeek Harness package to npm using [Trusted Publishing](https://docs.npmjs.com/trusted-publishers/).
+Set the new version in all five plugin manifests (`packages/agyqdrant-teamMemory/plugin.json`, `packages/codexqdrant-teamMemory/.codex-plugin/plugin.json`, `packages/opencodeqdrant-teamMemory/package.json`, `packages/zcodeqdrant-teamMemory/.zcode-plugin/plugin.json`, `packages/dshqdrant-teamMemory/package.json`) and push a matching `vX.Y.Z` tag. `.github/workflows/ci.yml` runs parity, tests, and archive builds on every push to `main` and pull request; `.github/workflows/release.yml` publishes GitHub release archives and `dshqdrant-teammemory` to npm using [Trusted Publishing](https://docs.npmjs.com/trusted-publishers/).
