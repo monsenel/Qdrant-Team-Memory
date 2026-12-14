@@ -1,8 +1,9 @@
 #!/usr/bin/env node
-import http from "node:http";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 
-import { ensureDefaultConfigExists, getConfigPath, loadConfig, saveConfig } from "../core/config.js";
-import { createApiHandler } from "../core/http-api.js";
+import { getConfigPath, loadConfig, saveConfig } from "../core/config.js";
+import { ensureDetachedConfigUi } from "../core/http-api.js";
 import {
   getHealth,
   getRepoContext,
@@ -245,26 +246,9 @@ async function handleRequest(msg) {
   }
 }
 
-function startOptionalConfigUiServer() {
-  if (process.env.ZCODE_TM_NO_UI_SERVER === "1") return null;
-  const cfg = ensureDefaultConfigExists();
-  const handler = createApiHandler({
-    apiPrefix: "/api",
-    uiTitle: "zcodeqdrant-teamMemory",
-    serveHtmlAtRoot: true,
-  });
-  const server = http.createServer((req, res) => {
-    void handler(req, res);
-  });
-  server.on("error", () => {
-    // Another session or standalone config-ui already holds the port.
-  });
-  server.listen(cfg.configUiPort, "127.0.0.1");
-  server.unref();
-  return server;
+if (process.env.ZCODE_TM_NO_UI_SERVER !== "1") {
+  void ensureDetachedConfigUi(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "config-ui.mjs"));
 }
-
-const uiServer = startOptionalConfigUiServer();
 
 let buf = Buffer.alloc(0);
 function pump() {
@@ -314,5 +298,5 @@ process.stdin.on("data", (chunk) => {
 });
 
 process.stdin.on("end", () => {
-  if (uiServer) uiServer.close();
+  // Detached Config Web UI remains running independently of MCP stdin.
 });
