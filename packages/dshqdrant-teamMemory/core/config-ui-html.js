@@ -128,9 +128,13 @@ export function renderConfigUiHtml(title = "agyqdrant-teamMemory") {
     border: 1px solid rgba(34,197,94,0.28);
     border-radius: 12px; padding: 14px 16px; margin-bottom: 14px;
   }
-  .savings-top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-end; gap: 14px; margin-bottom: 12px; }
+  .savings-top { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin: 12px 0; }
+  .savings-top .muted { font-size: 12px; }
+  .savings-top .savings-big { margin: 5px 0; }
+  .savings-top .missing { color: var(--muted); font-size: 20px; line-height: 31px; }
+  @media (max-width: 760px) { .savings-top { grid-template-columns: 1fr; } }
   .savings-big { font-size: 28px; font-weight: 800; color: #86efac; font-variant-numeric: tabular-nums; line-height: 1.1; }
-  .savings-sub { display: flex; flex-wrap: wrap; gap: 14px; font-size: 12px; color: var(--muted); }
+  .savings-sub { margin: 12px 0 7px; display: flex; flex-wrap: wrap; gap: 14px; font-size: 12px; color: var(--muted); }
   .stack-bar { height: 11px; border-radius: 999px; background: rgba(255,255,255,0.07); overflow: hidden; display: flex; gap: 1px; }
   .stack-seg { height: 100%; transition: width .25s ease; }
   .stack-leg { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 9px; font-size: 11px; color: var(--muted); }
@@ -232,8 +236,10 @@ function toggleAuto() {
 
 async function refreshAll(silent = false) {
   try {
-    const q = state.selectedSession ? '?session_id=' + encodeURIComponent(state.selectedSession) : '';
+    const requestedSession = state.selectedSession;
+    const q = requestedSession ? '?session_id=' + encodeURIComponent(state.selectedSession) : '';
     const [ov, tel] = await Promise.all([api('/overview'), api('/telemetry' + q)]);
+    if (requestedSession !== state.selectedSession) return;
     state.overview = ov;
     state.telemetry = tel;
     if (!state.tabInit) {
@@ -287,8 +293,8 @@ function renderDonutSvg(breakdown) {
     }
   }
   const svg = '<svg width="'+size+'" height="'+size+'" viewBox="0 0 '+size+' '+size+'">' + arcs +
-    '<text x="'+cx+'" y="'+(cy-3)+'" text-anchor="middle" fill="#e9edf5" font-size="18" font-weight="700">' + esc(fmtTok(total)) + '</text>' +
-    '<text x="'+cx+'" y="'+(cy+14)+'" text-anchor="middle" fill="#8f98ad" font-size="10">EST. SAVED</text></svg>';
+    '<text x="'+cx+'" y="'+(cy-3)+'" text-anchor="middle" fill="#e9edf5" font-size="18" font-weight="700">' + esc(fmtNum(total)) + '</text>' +
+    '<text x="'+cx+'" y="'+(cy+14)+'" text-anchor="middle" fill="#8f98ad" font-size="10">GROSS SAVED</text></svg>';
 
   const leg = breakdown.map(b => {
     const pct = total ? Math.round((b.tokens / total) * 100) : 0;
@@ -324,7 +330,7 @@ function renderTimelineSvg(buckets) {
     '<path d="'+linePts+'" fill="none" stroke="#22c55e" stroke-width="2" />' +
     labels +
     '<text x="4" y="'+(padT+8)+'" fill="#8f98ad" font-size="9">'+maxEv+'</text>' +
-    '</svg><div class="row muted" style="font-size:11px;margin-top:4px"><span class="row" style="gap:4px"><span class="dot" style="background:#4f8cff"></span>Event volume</span><span class="row" style="gap:4px"><span class="dot" style="background:#22c55e"></span>Tokens saved trend</span></div>';
+    '</svg><div class="row muted" style="font-size:11px;margin-top:4px"><span class="row" style="gap:4px"><span class="dot" style="background:#4f8cff"></span>Event volume</span><span class="row" style="gap:4px"><span class="dot" style="background:#22c55e"></span>Gross savings trend</span></div>';
 }
 
 function renderStackedBar(breakdown, total) {
@@ -332,7 +338,7 @@ function renderStackedBar(breakdown, total) {
     return '<div class="stack-bar"></div><div class="muted" style="font-size:11px;margin-top:7px">Use MCP tools or hooks to start tracking savings</div>';
   }
   const segs = (breakdown || []).filter(b => (b.tokens || 0) > 0).map(b => {
-    const pct = Math.max(1, (b.tokens / total) * 100);
+    const pct = (b.tokens / total) * 100;
     return '<div class="stack-seg" style="width:'+pct.toFixed(2)+'%;background:'+b.color+'" title="'+esc(b.label)+': '+fmtNum(b.tokens)+' tok ('+Math.round(pct)+'%)"></div>';
   }).join('');
   const leg = (breakdown || []).map(b => {
@@ -340,6 +346,30 @@ function renderStackedBar(breakdown, total) {
     return '<span class="row" style="gap:5px"><span class="dot" style="background:'+b.color+'"></span><span>'+esc(b.label)+'</span><span class="mono">'+fmtTok(b.tokens||0)+' ('+pct+'%)</span></span>';
   }).join('');
   return '<div class="stack-bar">'+segs+'</div><div class="stack-leg">'+leg+'</div>';
+}
+
+function savingsMetric(label, value, detail) {
+  return '<div><div>'+esc(label)+'</div><div class="savings-big'+(value == null ? ' missing' : '')+'">'+
+    esc(value ?? 'Unavailable')+'</div><div class="muted">'+esc(detail)+'</div></div>';
+}
+
+function renderSavings(sum, scope) {
+  const net = sum.netTokensSavedEst ?? 0;
+  const gross = sum.tokensSavedEst || 0;
+  const overhead = sum.emittedContextTokensEst || 0;
+  const input = sum.netSavingsPct;
+  const reduction = sum.interceptedSavingsPct;
+  const missing = sum.inputTokens > 0 && sum.missingUsageSessions
+    ? 'Host input missing for '+sum.missingUsageSessions+(sum.missingUsageSessions === 1 ? ' session' : ' sessions')
+    : (sum.inputTokens > 0 ? 'No positive input baseline' : 'Host input token count unavailable');
+  return '<div class="eyebrow" style="color:#86efac">Token Savings Spotlight · '+esc(scope)+'</div>'+
+    '<div class="savings-top">'+
+    savingsMetric('Est. net tokens saved', fmtNum(net), fmtNum(gross)+' gross − '+fmtNum(overhead)+' context tokens')+
+    savingsMetric('Est. input savings', input == null ? null : input.toFixed(1)+'%',
+      input == null ? missing : fmtNum(net)+' of '+fmtNum(sum.inputBaselineTokensEst)+' estimated uncached tokens')+
+    savingsMetric('Intercepted output reduction', reduction == null ? null : reduction.toFixed(1)+'%',
+      reduction == null ? 'No raw output sizes recorded' : fmtNum(sum.interceptedSavedEst)+' of '+fmtNum(sum.interceptedRawTokensEst)+' raw tokens')+
+    '</div>';
 }
 
 function renderPanel() {
@@ -352,9 +382,8 @@ function renderPanel() {
     const sum = tel.summary || {};
     const memoryActivity = (sum.memoriesSaved||0) + (sum.memoriesRecalled||0) + (sum.searches||0) + (sum.hintsInjected||0);
     const memoryDetail = memoryActivity
-      ? (sum.memoriesSaved||0)+' saved · '+(sum.memoriesRecalled||0)+' recalled · '+(sum.searches||0)+' code · '+(sum.hintsInjected||0)+' auto hints'
+      ? (sum.memoriesSaved||0)+' saved · '+(sum.memoriesRecalled||0)+' recalled · '+(sum.searches||0)+' code · '+(sum.hintsInjected||0)+(sum.hintsInjected===1 ? ' auto hint' : ' auto hints')
       : 'No memory or search activity recorded';
-    const life = tel.lifetime || {};
     const sessions = tel.sessions || [];
     const repos = ov.repos || [];
     const maxChunks = Math.max(1, ...repos.map(r => r.code_chunks || 0));
@@ -367,13 +396,7 @@ function renderPanel() {
       return true;
     });
     const selEv = state.selectedEvent || filteredEvents[0] || null;
-    const curSess = state.selectedSession ? (tel.currentSession || sessions.find(s => s.key === state.selectedSession) || null) : null;
-    const activePlat = curSess?.platform || '';
-    const platEntries = activePlat
-      ? [[activePlat, sum.tokensSavedEst || 0]]
-      : Object.entries(life.byPlatform || {});
-    const platSessCount = activePlat ? sessions.filter(s => s.platform === activePlat).length : (life.sessionCount || 0);
-    const platTotalTok = activePlat ? (life.byPlatform?.[activePlat] ?? sum.tokensSavedEst ?? 0) : (life.tokensSavedEst || 0);
+    const scope = state.selectedSession ? 'Selected session' : 'All sessions';
 
     el.innerHTML =
       '<div class="sess-bar">' +
@@ -383,33 +406,28 @@ function renderPanel() {
         '<span class="dot '+(s.active?'ok':'warn')+'"></span>' +
         '<span class="pbadge '+esc(s.platform)+'">'+esc(s.platform)+'</span>' +
         '<span class="mono">'+esc(String(s.sessionId).slice(0,12))+'</span>' +
-        '<span class="muted">· '+fmtTok(s.tokensSavedEst)+' saved</span></button>'
+        '<span class="muted">· '+fmtNum(s.netTokensSavedEst)+' net</span></button>'
       ).join('') +
       '<button class="btn" style="margin-left:auto" onclick="resetTelemetry()">Reset Stats</button>' +
       '</div>' +
 
       '<div class="savings-hero">' +
-      '<div class="savings-top">' +
-      '<div><div class="eyebrow" style="color:#86efac">Token Savings Spotlight · '+(state.selectedSession ? 'Selected Session' : 'All Sessions')+'</div>' +
-      '<div class="savings-big">'+fmtNum(sum.tokensSavedEst)+' <span style="font-size:15px;font-weight:600;color:#bbf7d0">tok ('+fmtTok(sum.tokensSavedEst)+')'+(sum.baselineSource === 'actual' && sum.savingsPct != null ? ' · <span style="color:#fde68a">'+sum.savingsPct+'%</span> <span style="color:#a7f3d0;font-weight:500">of '+fmtTok(sum.baselineTokensEst)+' total uncached input</span>'+(sum.interceptedSavingsPct != null ? ' · <span style="color:#93c5fd">'+sum.interceptedSavingsPct+'% smaller intercepted outputs</span>' : '') : (sum.baselineTokensEst > 0 && sum.savingsPct != null ? ' · <span style="color:#fde68a">'+sum.savingsPct+'%</span> <span style="color:#a7f3d0;font-weight:500">smaller intercepted outputs ('+fmtTok(sum.baselineTokensEst)+' raw)</span>' : ''))+'</span></div></div>' +
-      '<div class="savings-sub">' +
-      '<div><div class="muted">'+(activePlat ? esc(activePlat.toUpperCase())+' Total Saved' : 'All-Time Total Saved')+'</div><div class="mono" style="color:#e9edf5;font-weight:700">'+fmtNum(platTotalTok)+' tok · '+platSessCount+(platSessCount===1?' session':' sessions')+'</div></div>' +
-      '<div><div class="muted">Reads Blocked</div><div class="mono" style="color:#93c5fd;font-weight:700" title="~'+fmtNum(sum.equivFullReadsAvoided||0)+' × 400L file equiv.">'+((sum.readBlocksLarge||0)+(sum.readBlocksDup||0))+' blocked <span style="font-weight:400;color:#8f98ad">(~'+fmtNum(sum.equivFullReadsAvoided||0)+'×400L)</span></div></div>' +
-      '<div><div class="muted">Est. Cost Avoided</div><div class="mono" style="color:#fcd34d;font-weight:700">$'+Number(sum.estCostSavedUsd?.standard||0).toFixed(3)+' @ $3/M · $'+Number(sum.estCostSavedUsd?.deepseek||0).toFixed(4)+' DeepSeek</div></div>' +
-      (platEntries.length ? '<div><div class="muted">By Platform</div><div class="row" style="gap:5px;margin-top:2px">'+platEntries.map(([p,v])=>'<span class="pbadge '+esc(p)+'">'+esc(p)+' '+fmtTok(v)+'</span>').join('')+'</div></div>' : '') +
-      '</div></div>' +
+      renderSavings(sum, scope) +
+      '<div class="savings-sub"><span>Share of gross savings by category</span>'+
+      '<span>Reads Blocked · '+((sum.readBlocksLarge||0)+(sum.readBlocksDup||0))+'</span>'+
+      '<span>Est. gross value at $3/M · $'+Number(sum.estCostSavedUsd?.standard||0).toFixed(3)+'</span></div>' +
       renderStackedBar(tel.savingsBreakdown || [], sum.tokensSavedEst || 0) +
       '</div>' +
 
       '<div class="kpis">' +
-      '<div class="kpi"><div class="lbl">Est. Tokens Saved</div><div class="val" style="color:#86efac">'+fmtNum(sum.tokensSavedEst)+'</div><div class="hint">Net: '+fmtNum(sum.netTokensSavedEst ?? sum.tokensSavedEst)+' ('+fmtNum(sum.emittedContextTokensEst||0)+'t overhead'+(sum.inputTokens > 0 ? ' · '+fmtTok(sum.inputTokens)+' in / '+fmtTok(sum.cachedTokens)+' cached' : ' · host session total N/A')+')</div></div>' +
+      '<div class="kpi"><div class="lbl">Uncached Input Tokens</div><div class="val">'+(sum.inputTokens > 0 && !sum.missingUsageSessions ? fmtNum(sum.inputTokens) : 'Unavailable')+'</div><div class="hint">'+(sum.inputTokens > 0 && !sum.missingUsageSessions ? fmtNum(sum.cachedTokens)+' cached tokens excluded' : 'Requires host usage for every session')+'</div></div>' +
       '<div class="kpi"><div class="lbl">Guards &amp; Compressions</div><div class="val" style="color:#93c5fd">'+((sum.readBlocksDup||0)+(sum.readBlocksLarge||0)+(sum.rtkRewrites||0))+'</div><div class="hint">'+(sum.readBlocksLarge||0)+' large · '+(sum.readBlocksDup||0)+' dup · '+(sum.rtkRewrites||0)+' rtk</div></div>' +
       '<div class="kpi"><div class="lbl">Memories &amp; Searches</div><div class="val" style="color:#d8b4fe">'+memoryActivity+'</div><div class="hint">'+memoryDetail+'</div></div>' +
       '<div class="kpi"><div class="lbl">Avg Qdrant Latency</div><div class="val">'+(sum.avgLatencyMs||0)+' ms</div><div class="hint">'+(sum.totalEvents||0)+' events · '+(sum.filesIndexed||0)+' indexes</div></div>' +
       '</div>' +
 
       '<div class="grid2">' +
-      '<div class="card"><div class="card-title"><span>Token Savings Breakdown</span><span class="muted mono">'+fmtNum(sum.tokensSavedEst)+' tok</span></div>' + renderDonutSvg(tel.savingsBreakdown || []) + '</div>' +
+      '<div class="card"><div class="card-title"><span>Gross Savings Breakdown</span><span class="muted mono">'+fmtNum(sum.tokensSavedEst)+' tok</span></div>' + renderDonutSvg(tel.savingsBreakdown || []) + '</div>' +
       '<div class="card"><div class="card-title"><span>Session Activity &amp; Savings Timeline</span><span class="muted">12 buckets</span></div>' + renderTimelineSvg(tel.timeline || []) + '</div>' +
       '</div>' +
 

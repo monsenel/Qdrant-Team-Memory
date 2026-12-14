@@ -1392,8 +1392,29 @@ test("telemetry tracks emitted context overhead, inputTokens, cachedTokens, and 
     assert.ok(!uiHtml.includes("Hooks Active: ' + activeHooks + ' / 5"));
     assert.ok(uiHtml.includes("Object.keys(hk).length"));
     assert.ok(uiHtml.includes("Reads Blocked"));
-    assert.ok(uiHtml.includes("total uncached input"));
-    assert.ok(uiHtml.includes("smaller intercepted outputs"));
+    const script = uiHtml.split("<script>")[1].split("</script>")[0];
+    const render = new Function("document", "tel", script.slice(0, script.lastIndexOf("toggleAuto();")) +
+      "state.overview = {}; state.telemetry = tel; state.selectedSession = tel.currentSession?.key || ''; renderPanel();");
+    function dashboard(tel) {
+      const panel = {};
+      render({ getElementById: () => panel }, tel);
+      assert.match(panel.innerHTML, /Est. net tokens saved.*Est. input savings.*Intercepted output reduction/);
+      return panel.innerHTML;
+    }
+    assert.match(dashboard(tel), /18[.]2%.*100[.]0%/);
+    assert.match(dashboard(estTel), /Host input token count unavailable.*75[.]0%/);
+    assert.match(dashboard(heurTel), /Host input token count unavailable.*No raw output sizes recorded/);
+    clearTelemetry();
+    recordEvent({ platform: "opencode", sessionId: "one", event: "rtk_compress",
+      inputTokens: 900, rawTokensEst: 200, tokensSavedEst: 100 });
+    recordEvent({ platform: "codex", sessionId: "two", event: "rtk_compress",
+      rawTokensEst: 800, tokensSavedEst: 200 });
+    const mixed = readTelemetry();
+    assert.equal(mixed.summary.netSavingsPct, null);
+    assert.equal(mixed.lifetime.netSavingsPct, null);
+    assert.equal(mixed.summary.interceptedSavingsPct, 30);
+    assert.match(dashboard(mixed), /Host input missing for 1 session.*30[.]0%/);
+    assert.equal(readTelemetry({sessionId: "opencode:one"}).summary.netSavingsPct, 10);
   } finally {
     env.cleanup();
   }
