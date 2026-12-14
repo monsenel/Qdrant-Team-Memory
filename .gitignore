@@ -7,3 +7,12 @@ node_modules/
 /dist/*.tgz
 /dist/*.zip
 /dist/SHA256SUMS
+
+# Local plugin state and development output
+**/telemetry.jsonl
+**/telemetry.jsonl.trim.lock
+*.bak-qdrant-tm
+*.sqlite-wal
+*.sqlite-shm
+.DS_Store
+/coverage/
