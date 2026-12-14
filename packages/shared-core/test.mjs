@@ -39,6 +39,7 @@ import {
   searchMemory,
 } from "./store.js";
 import { clearTelemetry, readTelemetry, recordEvent } from "./telemetry.js";
+import { renderConfigUiHtml } from "./config-ui-html.js";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, "../..");
@@ -1251,7 +1252,7 @@ test("searchCode applies capped lexical re-ranking above dense floor without exc
   }
 });
 
-test("telemetry tracks emitted context overhead, inputTokens, cachedTokens, and netSavingsPct", () => {
+test("telemetry tracks emitted context overhead, inputTokens, cachedTokens, and netSavingsPct", async () => {
   const env = withTempEnv();
   try {
     clearTelemetry();
@@ -1327,6 +1328,72 @@ test("telemetry tracks emitted context overhead, inputTokens, cachedTokens, and 
     const heurTel = readTelemetry({ sessionId: "s-heur" });
     assert.equal(heurTel.summary.baselineTokensEst, 0);
     assert.equal(heurTel.summary.savingsPct, null);
+
+    clearTelemetry();
+    for (const [id, saved] of [["old", 800], ["new", 1000]]) {
+      recordEvent({ platform: "opencode", sessionId: id, event: "bash_read_guard_large",
+        tokensSavedEst: saved, rawTokensEst: 1000, contextBytes: 800 });
+      const { summary } = readTelemetry({ sessionId: id });
+      assert.equal(summary.netTokensSavedEst, 800);
+      assert.equal(summary.interceptedSavingsPct, 80);
+    }
+    // Legacy read_guard_large without rawTokensEst contributes (saved + 350) to intercepted baseline
+    clearTelemetry();
+    recordEvent({
+      platform: "opencode",
+      sessionId: "s-legacy-guard",
+      event: "bash_read_guard_large",
+      tokensSavedEst: 4650,
+    });
+    const legacyTel = readTelemetry({ sessionId: "s-legacy-guard" });
+    assert.equal(legacyTel.summary.interceptedRawTokensEst, 5000);
+    assert.equal(legacyTel.summary.interceptedSavingsPct, 93);
+    assert.equal(legacyTel.summary.savingsPct, 93);
+
+    // OpenCode SQLite session_v2 enrichment supplies actual inputTokens/cachedTokens when events lack them
+    const { DatabaseSync } = await import("node:sqlite");
+    const dbPath = path.join(env.tmp, "opencode-test.db");
+    const db = new DatabaseSync(dbPath);
+    db.exec(
+      "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, tokens_input INTEGER, tokens_cache_read INTEGER, tokens_cache_write INTEGER, tokens_output INTEGER)"
+    );
+    db.prepare(
+      "INSERT INTO session_v2 (id, tokens_input, tokens_cache_read, tokens_cache_write, tokens_output) VALUES (?, ?, ?, ?, ?)"
+    ).run("ses_db_1", 100000, 2000000, 0, 15000);
+    db.close();
+
+    const prevOcDb = process.env.OPENCODE_DB_PATH;
+    process.env.OPENCODE_DB_PATH = dbPath;
+    try {
+      clearTelemetry();
+      recordEvent({
+        platform: "opencode",
+        sessionId: "ses_db_1",
+        event: "rtk_compress",
+        tokensSavedEst: 25000,
+        rawTokensEst: 40000,
+      });
+      const dbTel = readTelemetry({ sessionId: "opencode:ses_db_1" });
+      assert.equal(dbTel.summary.baselineSource, "actual");
+      assert.equal(dbTel.summary.inputTokens, 100000);
+      assert.equal(dbTel.summary.cachedTokens, 2000000);
+      // 25000 / (100000 + 25000) = 20%
+      assert.equal(dbTel.summary.savingsPct, 20);
+      assert.equal(dbTel.summary.interceptedSavingsPct, 62.5);
+      assert.equal(dbTel.lifetime.inputTokens, 100000);
+      assert.equal(dbTel.lifetime.baselineSource, "actual");
+    } finally {
+      if (prevOcDb === undefined) delete process.env.OPENCODE_DB_PATH;
+      else process.env.OPENCODE_DB_PATH = prevOcDb;
+    }
+
+    // Dashboard HTML renders dynamic hook count, honest Reads Blocked, and dual percentage labels
+    const uiHtml = renderConfigUiHtml("test-ui");
+    assert.ok(!uiHtml.includes("Hooks Active: ' + activeHooks + ' / 5"));
+    assert.ok(uiHtml.includes("Object.keys(hk).length"));
+    assert.ok(uiHtml.includes("Reads Blocked"));
+    assert.ok(uiHtml.includes("total uncached input"));
+    assert.ok(uiHtml.includes("smaller intercepted outputs"));
   } finally {
     env.cleanup();
   }
