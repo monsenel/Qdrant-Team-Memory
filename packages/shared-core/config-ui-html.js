@@ -354,7 +354,7 @@ function renderPanel() {
     const maxChunks = Math.max(1, ...repos.map(r => r.code_chunks || 0));
     const maxOp = Math.max(1, ...(tel.opStats || []).map(o => o.count || 0));
     const filteredEvents = (tel.recentEvents || []).filter(ev => {
-      if (state.evFilter === 'guards') return ev.event.startsWith('read_guard') || ev.event === 'rtk_rewrite';
+      if (state.evFilter === 'guards') return ev.event.startsWith('read_guard') || ev.event.startsWith('bash_read_guard') || ev.event === 'rtk_rewrite' || ev.event === 'rtk_compress';
       if (state.evFilter === 'search') return ev.event === 'search_code' || ev.event === 'code_hints' || ev.event === 'get_symbol';
       if (state.evFilter === 'memory') return ev.event.includes('memory') || ev.event === 'session_start' || ev.event === 'get_repo_context';
       if (state.evFilter === 'index') return ev.event.startsWith('index_');
@@ -466,8 +466,10 @@ function renderPanel() {
       chkBox('h-ss', 'Session Brief', hk.sessionBrief) +
       chkBox('h-ch', 'Code Hints', hk.codeHints) +
       chkBox('h-rg', 'Read Guard', hk.readGuard) +
-      chkBox('h-rtk', 'RTK Command Rewrite', hk.rtkRewrite) +
+      chkBox('h-brg', 'Bash File-Read Guard', hk.bashReadGuard) +
+      chkBox('h-rtk', 'RTK / Embedded Output Compression', hk.rtkRewrite) +
       chkBox('h-pe', 'Post-Edit Auto Index', hk.postEditIndex) +
+      chkBox('h-ho', 'Long-Session Handoff Nudge', hk.handoffNudge) +
       '</div><div class="row" style="margin-top:14px;justify-content:flex-end">' +
       '<button class="btn primary" onclick="saveConfig()">Save Configuration</button>' +
       '</div></div>';
@@ -592,8 +594,10 @@ async function saveConfig() {
           sessionBrief: document.getElementById('h-ss').checked,
           codeHints: document.getElementById('h-ch').checked,
           readGuard: document.getElementById('h-rg').checked,
+          bashReadGuard: document.getElementById('h-brg').checked,
           rtkRewrite: document.getElementById('h-rtk').checked,
           postEditIndex: document.getElementById('h-pe').checked,
+          handoffNudge: document.getElementById('h-ho').checked,
         },
       },
     });
