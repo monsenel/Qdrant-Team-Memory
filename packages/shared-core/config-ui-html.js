@@ -189,6 +189,7 @@ function fmtNum(n) { return Number(n || 0).toLocaleString(); }
 
 function fmtTok(n) {
   const v = Number(n || 0);
+  if (v >= 1_000_000) return (v / 1_000_000).toFixed(1) + 'M';
   return v >= 1000 ? (v / 1000).toFixed(1) + 'k' : String(v);
 }
 
@@ -263,11 +264,12 @@ function renderPills() {
   const qOk = ov.health?.qdrant?.ok === true;
   const emb = ov.health?.embedder || {};
   const hk = ov.config?.hooks || {};
+  const totalHooks = Math.max(1, Object.keys(hk).length);
   const activeHooks = Object.values(hk).filter(Boolean).length;
   document.getElementById('pills').innerHTML =
     '<span class="pill"><span class="dot ' + (qOk ? 'ok' : 'bad') + '"></span>Qdrant: ' + esc(ov.config?.qdrantUrl || '') + (qOk ? ' (Connected)' : ' (Offline)') + '</span>' +
     '<span class="pill"><span class="dot ' + (emb.ok ? 'ok' : 'warn') + '"></span>Embedder: ' + esc(emb.activeProvider || emb.provider || 'auto') + ' (' + esc(emb.model || '') + ')</span>' +
-    '<span class="pill"><span class="dot ok"></span>Hooks Active: ' + activeHooks + ' / 5</span>' +
+    '<span class="pill"><span class="dot ok"></span>Hooks Active: ' + activeHooks + ' / ' + totalHooks + '</span>' +
     '<span class="pill"><span class="dot ok"></span>Tracked Sessions: ' + ((state.telemetry?.sessions || []).length) + '</span>';
 }
 
@@ -348,6 +350,10 @@ function renderPanel() {
   if (state.tab === 'live') {
     const tel = state.telemetry || { sessions: [], lifetime: {}, summary: {}, savingsBreakdown: [], timeline: [], opStats: [], recentEvents: [] };
     const sum = tel.summary || {};
+    const memoryActivity = (sum.memoriesSaved||0) + (sum.memoriesRecalled||0) + (sum.searches||0) + (sum.hintsInjected||0);
+    const memoryDetail = memoryActivity
+      ? (sum.memoriesSaved||0)+' saved · '+(sum.memoriesRecalled||0)+' recalled · '+(sum.searches||0)+' code · '+(sum.hintsInjected||0)+' auto hints'
+      : 'No memory or search activity recorded';
     const life = tel.lifetime || {};
     const sessions = tel.sessions || [];
     const repos = ov.repos || [];
@@ -385,10 +391,10 @@ function renderPanel() {
       '<div class="savings-hero">' +
       '<div class="savings-top">' +
       '<div><div class="eyebrow" style="color:#86efac">Token Savings Spotlight · '+(state.selectedSession ? 'Selected Session' : 'All Sessions')+'</div>' +
-      '<div class="savings-big">'+fmtNum(sum.tokensSavedEst)+' <span style="font-size:15px;font-weight:600;color:#bbf7d0">tok ('+fmtTok(sum.tokensSavedEst)+')'+(sum.baselineTokensEst > 0 && sum.savingsPct != null ? ' · <span style="color:#fde68a">'+sum.savingsPct+'%</span> <span style="color:#a7f3d0;font-weight:500">of '+fmtNum(sum.baselineTokensEst)+' '+(sum.baselineSource==='actual'?'actual':'intercepted')+'</span>' : '')+'</span></div></div>' +
+      '<div class="savings-big">'+fmtNum(sum.tokensSavedEst)+' <span style="font-size:15px;font-weight:600;color:#bbf7d0">tok ('+fmtTok(sum.tokensSavedEst)+')'+(sum.baselineSource === 'actual' && sum.savingsPct != null ? ' · <span style="color:#fde68a">'+sum.savingsPct+'%</span> <span style="color:#a7f3d0;font-weight:500">of '+fmtTok(sum.baselineTokensEst)+' total uncached input</span>'+(sum.interceptedSavingsPct != null ? ' · <span style="color:#93c5fd">'+sum.interceptedSavingsPct+'% smaller intercepted outputs</span>' : '') : (sum.baselineTokensEst > 0 && sum.savingsPct != null ? ' · <span style="color:#fde68a">'+sum.savingsPct+'%</span> <span style="color:#a7f3d0;font-weight:500">smaller intercepted outputs ('+fmtTok(sum.baselineTokensEst)+' raw)</span>' : ''))+'</span></div></div>' +
       '<div class="savings-sub">' +
-      '<div><div class="muted">'+(activePlat ? esc(activePlat.toUpperCase())+' Total Saved' : 'All-Time Total Saved')+'</div><div class="mono" style="color:#e9edf5;font-weight:700">'+fmtNum(platTotalTok)+' tok · '+platSessCount+' sessions</div></div>' +
-      '<div><div class="muted">Full-File Reads Avoided</div><div class="mono" style="color:#93c5fd;font-weight:700">~'+fmtNum(sum.equivFullReadsAvoided||0)+' files</div></div>' +
+      '<div><div class="muted">'+(activePlat ? esc(activePlat.toUpperCase())+' Total Saved' : 'All-Time Total Saved')+'</div><div class="mono" style="color:#e9edf5;font-weight:700">'+fmtNum(platTotalTok)+' tok · '+platSessCount+(platSessCount===1?' session':' sessions')+'</div></div>' +
+      '<div><div class="muted">Reads Blocked</div><div class="mono" style="color:#93c5fd;font-weight:700" title="~'+fmtNum(sum.equivFullReadsAvoided||0)+' × 400L file equiv.">'+((sum.readBlocksLarge||0)+(sum.readBlocksDup||0))+' blocked <span style="font-weight:400;color:#8f98ad">(~'+fmtNum(sum.equivFullReadsAvoided||0)+'×400L)</span></div></div>' +
       '<div><div class="muted">Est. Cost Avoided</div><div class="mono" style="color:#fcd34d;font-weight:700">$'+Number(sum.estCostSavedUsd?.standard||0).toFixed(3)+' @ $3/M · $'+Number(sum.estCostSavedUsd?.deepseek||0).toFixed(4)+' DeepSeek</div></div>' +
       (platEntries.length ? '<div><div class="muted">By Platform</div><div class="row" style="gap:5px;margin-top:2px">'+platEntries.map(([p,v])=>'<span class="pbadge '+esc(p)+'">'+esc(p)+' '+fmtTok(v)+'</span>').join('')+'</div></div>' : '') +
       '</div></div>' +
@@ -396,9 +402,9 @@ function renderPanel() {
       '</div>' +
 
       '<div class="kpis">' +
-      '<div class="kpi"><div class="lbl">Est. Tokens Saved</div><div class="val" style="color:#86efac">'+fmtNum(sum.tokensSavedEst)+'</div><div class="hint">Net: '+fmtNum(sum.netTokensSavedEst ?? sum.tokensSavedEst)+' ('+fmtNum(sum.emittedContextTokensEst||0)+'t overhead'+(sum.netSavingsPct!=null ? ' · '+sum.netSavingsPct+'% net' : '')+')</div></div>' +
+      '<div class="kpi"><div class="lbl">Est. Tokens Saved</div><div class="val" style="color:#86efac">'+fmtNum(sum.tokensSavedEst)+'</div><div class="hint">Net: '+fmtNum(sum.netTokensSavedEst ?? sum.tokensSavedEst)+' ('+fmtNum(sum.emittedContextTokensEst||0)+'t overhead'+(sum.inputTokens > 0 ? ' · '+fmtTok(sum.inputTokens)+' in / '+fmtTok(sum.cachedTokens)+' cached' : ' · host session total N/A')+')</div></div>' +
       '<div class="kpi"><div class="lbl">Guards &amp; Compressions</div><div class="val" style="color:#93c5fd">'+((sum.readBlocksDup||0)+(sum.readBlocksLarge||0)+(sum.rtkRewrites||0))+'</div><div class="hint">'+(sum.readBlocksLarge||0)+' large · '+(sum.readBlocksDup||0)+' dup · '+(sum.rtkRewrites||0)+' rtk</div></div>' +
-      '<div class="kpi"><div class="lbl">Memories &amp; Searches</div><div class="val" style="color:#d8b4fe">'+((sum.memoriesSaved||0)+(sum.memoriesRecalled||0)+(sum.searches||0))+'</div><div class="hint">'+(sum.memoriesSaved||0)+' saved · '+(sum.memoriesRecalled||0)+' recalled · '+(sum.searches||0)+' code</div></div>' +
+      '<div class="kpi"><div class="lbl">Memories &amp; Searches</div><div class="val" style="color:#d8b4fe">'+memoryActivity+'</div><div class="hint">'+memoryDetail+'</div></div>' +
       '<div class="kpi"><div class="lbl">Avg Qdrant Latency</div><div class="val">'+(sum.avgLatencyMs||0)+' ms</div><div class="hint">'+(sum.totalEvents||0)+' events · '+(sum.filesIndexed||0)+' indexes</div></div>' +
       '</div>' +
 
