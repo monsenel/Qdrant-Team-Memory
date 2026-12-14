@@ -6,12 +6,9 @@ import { fileURLToPath } from "node:url";
 
 import { isPathAllowed, loadConfig } from "../core/config.js";
 import {
-  formatSessionBrief,
-  getRepoContext,
-  gitMetadata,
+  buildCompactBrief,
   resolveRepoRoot,
 } from "../core/store.js";
-import { recordEvent } from "../core/telemetry.js";
 
 function failOpen() {
   process.stdout.write("{}\n");
@@ -48,9 +45,7 @@ async function main() {
   }
 
   let brief = "";
-  let queued = false;
   const convId = String(payload.conversationId || "default");
-  const t0 = Date.now();
   try {
     if (cfg.hooks.postEditIndex) {
       const bgScript = path.resolve(
@@ -67,33 +62,21 @@ async function main() {
         },
       });
       child.unref();
-      queued = true;
     }
   } catch {
     // non-fatal
   }
 
   try {
-    const ctxData = await Promise.race([
-      getRepoContext(repoRoot, cfg, { platform: "antigravity", sessionId: convId, skipEvent: true }),
+    const res = await Promise.race([
+      buildCompactBrief(repoRoot, cfg, {
+        platform: "antigravity",
+        sessionId: convId,
+        autoIndex: false,
+      }),
       new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), 3500)),
     ]);
-    const meta = gitMetadata(repoRoot);
-    const repoMap =
-      ctxData.repo_map && !String(ctxData.repo_map).startsWith("Not indexed yet.")
-        ? ctxData.repo_map
-        : "";
-    brief = formatSessionBrief(ctxData.repo_id, meta, ctxData.memories || [], repoMap, queued);
-    recordEvent({
-      platform: "antigravity",
-      sessionId: convId,
-      repoId: ctxData.repo_id,
-      event: "session_start",
-      latencyMs: Date.now() - t0,
-      tokensSavedEst: (ctxData.memories?.length || 0) * 120 + (repoMap ? 400 : 0),
-      detail: `${ctxData.memories?.length || 0} memories loaded`,
-      ok: true,
-    });
+    brief = res?.text || "";
   } catch {
     failOpen();
   }

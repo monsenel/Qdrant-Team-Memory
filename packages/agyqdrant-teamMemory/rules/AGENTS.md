@@ -1,7 +1,7 @@
 # Team Memory guidance for Antigravity
 
 1. **Use injected context & symbol pointers first:** Read the `SessionStart` brief and `[team-memory code hints]` first before calling `read_file`.
-2. **MCP cheat sheet (`call_mcp_tool` with `ServerName: "agyqdrant-teammemory_qdrant"` when installed as a plugin, or `"qdrant"` if registered globally):**
+2. **MCP cheat sheet (`call_mcp_tool` with `ServerName: "agyqdrant-teamMemory_qdrant"` when installed as a plugin, or `"qdrant"` if registered globally):**
    - `get_repo_context` — `{"repo_path": "..."}` (repo map + recent memories)
    - `search_code` — `{"repo_path": "...", "query": "...", "top_k": 5}` (AST symbol search)
    - `get_symbol` — `{"repo_path": "...", "file_path": "<rel>", "symbol_name": "..."}` (AST outline if `symbol_name` omitted, or exact lines)
