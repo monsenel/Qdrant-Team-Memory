@@ -782,6 +782,7 @@ export function getSymbol(repoPath, filePath, symbolName = "", meta = {}) {
     event: "get_symbol",
     latencyMs: Date.now() - t0,
     tokensSavedEst: Math.round(savedChars / 4),
+    rawTokensEst: Math.round(text.length / 4),
     detail: `${rel}${symbolName ? `#${symbolName}` : " (skeleton)"}`,
     ok: Boolean(res.found),
   });
