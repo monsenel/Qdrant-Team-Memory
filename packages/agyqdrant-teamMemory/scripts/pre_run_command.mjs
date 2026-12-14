@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { buildFileSkeleton } from "../core/chunker.js";
-import { chooseCommandRewrite, extractBashReadTarget } from "../core/compressor.js";
+import { chooseCommandRewrite, bashReadGuardPaths } from "../core/compressor.js";
 import { isPathAllowed, loadConfig } from "../core/config.js";
 import { computeRepoId, resolveRepoRoot } from "../core/store.js";
 import { recordEvent } from "../core/telemetry.js";
@@ -13,7 +13,7 @@ import { recordEvent } from "../core/telemetry.js";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const COMPRESS_BIN = path.resolve(HERE, "../bin/tm-compress.mjs");
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
-const DUPLICATE_WINDOW_STEPS = 12;
+const DUPLICATE_WINDOW_STEPS = 48;
 const LARGE_LINE_THRESHOLD = 400;
 
 function allow(overwriteCmd = null) {
@@ -84,20 +84,8 @@ function formatSkeleton(filePath, text) {
 }
 
 function checkBashReadGuard(cmd, baseCwd, payload, convId) {
-  const target = extractBashReadTarget(cmd, baseCwd);
-  if (!target || target.bounded) return;
-
-  let resolved;
-  let stat;
-  try {
-    resolved = fs.realpathSync(target.filePath);
-    stat = fs.statSync(resolved);
-    if (!stat.isFile()) return;
-  } catch {
-    return;
-  }
-  if (!isPathAllowed(resolved).allowed) return;
-
+  const paths = bashReadGuardPaths(cmd, baseCwd);
+  if (!paths.length) return;
   const statePath = path.join(os.tmpdir(), `agy-tm-read-${convId}.json`);
   let state = loadState(statePath);
   const compactions = countCheckpoints(String(payload.transcriptPath || ""));
@@ -106,71 +94,89 @@ function checkBashReadGuard(cmd, baseCwd, payload, convId) {
   }
 
   const stepIdx = Number(payload.stepIdx || 0);
-  const key = `${resolved}|null|null`;
-  if (!state.reads || typeof state.reads !== "object") state.reads = {};
-  const prev = state.reads[key];
-
-  if (
-    prev &&
-    prev.mtime === stat.mtimeMs &&
-    stepIdx - Number(prev.step ?? -999) >= 0 &&
-    stepIdx - Number(prev.step ?? -999) <= DUPLICATE_WINDOW_STEPS
-  ) {
-    const delta = stepIdx - Number(prev.step ?? stepIdx);
-    delete state.reads[key];
-    saveState(statePath, state);
-    recordEvent({
-      platform: "antigravity",
-      sessionId: convId,
-      repoId: computeRepoId(resolveRepoRoot(path.dirname(resolved))),
-      event: "bash_read_guard_dup",
-      tokensSavedEst: Math.max(200, Math.round(stat.size / 4)),
-      detail: `${path.basename(resolved)} (${delta} steps ago)`,
-      ok: true,
-    });
-    deny(
-      `Duplicate unchanged bash read blocked: ${path.basename(resolved)} was read ${delta} steps ago. Use get_symbol or a bounded slice (retrying will be allowed).`
-    );
-  }
-
-  let isText = false;
-  let rawBytes = Buffer.alloc(0);
-  if (stat.size <= MAX_FILE_BYTES) {
+  const pendingReads = {};
+  for (const filePath of paths) {
+    let resolved;
+    let stat;
     try {
-      rawBytes = fs.readFileSync(resolved);
-      isText = !rawBytes.subarray(0, 8192).includes(0);
+      resolved = fs.realpathSync(filePath);
+      stat = fs.statSync(resolved);
+      if (!stat.isFile()) continue;
     } catch {
-      return;
+      continue;
     }
-  }
+    if (!isPathAllowed(resolved).allowed) continue;
 
-  if (!Array.isArray(state.warned_large)) state.warned_large = [];
-  if (isText && !state.warned_large.includes(resolved)) {
-    const text = rawBytes.toString("utf8");
-    const lineCount = text.split(/\r?\n/).length;
-    if (lineCount > LARGE_LINE_THRESHOLD) {
-      state.warned_large.push(resolved);
-      if (state.warned_large.length > 80) state.warned_large = state.warned_large.slice(-60);
+    const key = `${resolved}|null|null`;
+    if (!state.reads || typeof state.reads !== "object") state.reads = {};
+    const prev = state.reads[key];
+
+    if (
+      prev &&
+      prev.mtime === stat.mtimeMs &&
+      stepIdx - Number(prev.step ?? -999) >= 0 &&
+      stepIdx - Number(prev.step ?? -999) <= DUPLICATE_WINDOW_STEPS
+    ) {
+      const delta = stepIdx - Number(prev.step ?? stepIdx);
+      delete state.reads[key];
       saveState(statePath, state);
-      const skel = formatSkeleton(resolved, text);
-      let msg = `Large unbounded bash read (${lineCount} lines) of ${path.basename(
-        resolved
-      )}. Use get_symbol or bounded sed/head/tail (retry is allowed):`;
-      if (skel) msg = `${msg}\n${skel}`;
       recordEvent({
         platform: "antigravity",
         sessionId: convId,
         repoId: computeRepoId(resolveRepoRoot(path.dirname(resolved))),
-        event: "bash_read_guard_large",
-        tokensSavedEst: Math.max(250, Math.round((text.length - skel.length) / 4)),
-        detail: `${path.basename(resolved)} (${lineCount} lines -> skeleton)`,
+        event: "bash_read_guard_dup",
+        tokensSavedEst: Math.max(200, Math.round(stat.size / 4)),
+        rawTokensEst: Math.max(200, Math.round(stat.size / 4)),
+        detail: `${path.basename(resolved)} (${delta} steps ago)`,
         ok: true,
       });
-      deny(msg);
+      deny(
+        `Duplicate unchanged bash read blocked: ${path.basename(resolved)} was read ${delta} steps ago. Use get_symbol or a bounded slice (retrying will be allowed).`
+      );
     }
-  }
 
-  state.reads[key] = { mtime: stat.mtimeMs, step: stepIdx };
+    let isText = false;
+    let rawBytes = Buffer.alloc(0);
+    if (stat.size <= MAX_FILE_BYTES) {
+      try {
+        rawBytes = fs.readFileSync(resolved);
+        isText = !rawBytes.subarray(0, 8192).includes(0);
+      } catch {
+        continue;
+      }
+    }
+
+    if (!Array.isArray(state.warned_large)) state.warned_large = [];
+    if (isText && !state.warned_large.includes(resolved)) {
+      const text = rawBytes.toString("utf8");
+      const lineCount = text.split(/\r?\n/).length;
+      if (lineCount > LARGE_LINE_THRESHOLD) {
+        state.warned_large.push(resolved);
+        if (state.warned_large.length > 80) state.warned_large = state.warned_large.slice(-60);
+        saveState(statePath, state);
+        const skel = formatSkeleton(resolved, text);
+        let msg = `Large unbounded bash read (${lineCount} lines) of ${path.basename(
+          resolved
+        )}. Use get_symbol or bounded sed/head/tail (retry is allowed):`;
+        if (skel) msg = `${msg}\n${skel}`;
+        recordEvent({
+          platform: "antigravity",
+          sessionId: convId,
+          repoId: computeRepoId(resolveRepoRoot(path.dirname(resolved))),
+          event: "bash_read_guard_large",
+          tokensSavedEst: Math.round(text.length / 4),
+          rawTokensEst: Math.round(text.length / 4),
+          contextBytes: Buffer.byteLength(skel, "utf8"),
+          detail: `${path.basename(resolved)} (${lineCount} lines -> skeleton)`,
+          ok: true,
+        });
+        deny(msg);
+      }
+    }
+
+    pendingReads[key] = { mtime: stat.mtimeMs, step: stepIdx };
+  }
+  Object.assign(state.reads, pendingReads);
   if (Object.keys(state.reads).length > 80) {
     const entries = Object.entries(state.reads)
       .sort((a, b) => Number(a[1]?.step || 0) - Number(b[1]?.step || 0))

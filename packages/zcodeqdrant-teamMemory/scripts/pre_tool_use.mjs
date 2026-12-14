@@ -44,7 +44,7 @@ const ALLOW_PREFIXES = [
 ];
 
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
-const DUPLICATE_WINDOW_CALLS = 12;
+const DUPLICATE_WINDOW_CALLS = 48;
 const LARGE_LINE_THRESHOLD = 400;
 
 function allow(updatedInput = null) {

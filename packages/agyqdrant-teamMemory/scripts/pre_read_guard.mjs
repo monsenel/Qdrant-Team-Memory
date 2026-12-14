@@ -9,7 +9,7 @@ import { computeRepoId, resolveRepoRoot } from "../core/store.js";
 import { recordEvent } from "../core/telemetry.js";
 
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
-const DUPLICATE_WINDOW_STEPS = 12;
+const DUPLICATE_WINDOW_STEPS = 48;
 const LARGE_LINE_THRESHOLD = 400;
 
 function allow() {
@@ -126,6 +126,7 @@ async function main() {
       repoId: computeRepoId(resolveRepoRoot(path.dirname(resolved))),
       event: "read_guard_dup",
       tokensSavedEst: Math.max(200, Math.round(stat.size / 4)),
+      rawTokensEst: Math.max(200, Math.round(stat.size / 4)),
       detail: `${path.basename(resolved)} (${delta} steps ago)`,
       ok: true,
     });
@@ -173,7 +174,9 @@ async function main() {
         sessionId: convId,
         repoId: computeRepoId(resolveRepoRoot(path.dirname(resolved))),
         event: "read_guard_large",
-        tokensSavedEst: Math.max(250, Math.round((text.length - skel.length) / 4)),
+        tokensSavedEst: Math.round(text.length / 4),
+        rawTokensEst: Math.round(text.length / 4),
+        contextBytes: Buffer.byteLength(skel, "utf8"),
         detail: `${path.basename(resolved)} (${lineCount} lines -> skeleton)`,
         ok: true,
       });
