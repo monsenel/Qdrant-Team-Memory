@@ -1228,3 +1228,41 @@ test("telemetry tracks emitted context overhead, inputTokens, cachedTokens, and 
     env.cleanup();
   }
 });
+
+test("config-ui.mjs supports detached start, status, restart, and stop", () => {
+  const env = withTempEnv();
+  const uiScript = path.join(AGY_DIR, "bin/config-ui.mjs");
+  const port = 18769 + Math.floor(Math.random() * 1000);
+  const runUi = (args) =>
+    execFileSync(process.execPath, [uiScript, ...args], {
+      encoding: "utf8",
+      env: { ...process.env, PORT: String(port) },
+    });
+
+  try {
+    const startOut = runUi(["restart"]);
+    assert.ok(startOut.includes(`http://127.0.0.1:${port}`));
+
+    const st1 = JSON.parse(runUi(["status"]));
+    assert.equal(st1.running, true);
+    assert.ok(Number.isInteger(st1.pid) && st1.pid > 0);
+
+    const restartOut = runUi(["restart"]);
+    assert.ok(restartOut.includes(`http://127.0.0.1:${port}`));
+    const st2 = JSON.parse(runUi(["status"]));
+    assert.equal(st2.running, true);
+    assert.notEqual(st2.pid, st1.pid);
+
+    const stopOut = runUi(["stop"]);
+    assert.ok(stopOut.includes("Stopped"));
+    const st3 = JSON.parse(runUi(["status"]));
+    assert.equal(st3.running, false);
+  } finally {
+    try {
+      runUi(["stop"]);
+    } catch {
+      // ignore
+    }
+    env.cleanup();
+  }
+});
