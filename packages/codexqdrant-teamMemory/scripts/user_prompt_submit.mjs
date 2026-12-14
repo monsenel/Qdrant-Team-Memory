@@ -5,7 +5,12 @@ import os from "node:os";
 import path from "node:path";
 
 import { isPathAllowed, loadConfig } from "../core/config.js";
-import { codeHints, computeRepoId, recentMemories, resolveRepoRoot } from "../core/store.js";
+import { computeRepoId, resolveRepoRoot, searchCode } from "../core/store.js";
+import { recordEvent } from "../core/telemetry.js";
+
+const HINT_HEADER = "[team-memory code hints]";
+const MAX_HINT_CHARS = 320;
+const RECENT_TURNS = 5;
 
 const TRIVIAL_RE =
   /^(yes|no|ok|okay|go|do it|continue|proceed|thanks|thank you|lgtm|looks good|sure)[\s!?.]*$/i;
@@ -22,17 +27,18 @@ async function readStdin() {
 }
 
 function loadState(statePath) {
+  if (!statePath) return undefined;
   try {
     return JSON.parse(fs.readFileSync(statePath, "utf8"));
   } catch {
-    return { last_prompt_hash: "", turns: 0, nudged: false };
+    return undefined;
   }
 }
 
 function saveState(statePath, state) {
   try {
-    const tmp = `${statePath}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(state), "utf8");
+    const tmp = `${statePath}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(state), { mode: 0o600 });
     fs.renameSync(tmp, statePath);
   } catch {
     // ignore
@@ -59,67 +65,77 @@ async function main() {
   const repoRoot = resolveRepoRoot(rawRepo);
   if (!isPathAllowed(repoRoot).allowed) noop();
 
-  const convId = String(payload.session_id || payload.conversationId || "default").replace(
-    /[^a-zA-Z0-9._-]/g,
-    "_"
-  );
-  const statePath = path.join(os.tmpdir(), `codex-tm-prompt-${convId}.json`);
-  const state = loadState(statePath);
+  const convId = String(payload.session_id || payload.conversationId || "");
+  const sessionKey = crypto.createHash("sha256").update(convId).digest("hex");
+  const statePath = convId ? path.join(os.tmpdir(), `codex-tm-prompt-${sessionKey}.json`) : null;
+  // Carry the handoff counter forward for sessions that predate hashed state filenames.
+  const legacyPath = /^[a-zA-Z0-9._-]{1,128}$/.test(convId)
+    ? path.join(os.tmpdir(), `codex-tm-prompt-${convId}.json`)
+    : null;
+  const state = loadState(statePath) ?? loadState(legacyPath) ?? { turns: 0, nudged: false };
   state.turns = Number(state.turns || 0) + 1;
+  state.hints = (state.hints || []).filter(({ turn }) => turn >= state.turns - RECENT_TURNS);
 
-  const parts = [];
+  const repoId = computeRepoId(repoRoot);
   const prompt = String(payload.prompt || payload.user_prompt || payload.input || "").trim();
-  const promptHash = prompt ? crypto.createHash("sha1").update(prompt, "utf8").digest("hex") : "";
-
-  if (promptHash && promptHash !== state.last_prompt_hash) {
-    state.last_prompt_hash = promptHash;
-    if (prompt.length >= 15 && !prompt.startsWith("/") && !TRIVIAL_RE.test(prompt)) {
-      try {
-        const res = await Promise.race([
-          codeHints(repoRoot, prompt.slice(0, 500), 4, 0.48, cfg, {
-            platform: "codex",
-            sessionId: convId,
-          }),
-          new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), 1800)),
-        ]);
-        if (res?.hint_block) parts.push(res.hint_block);
-      } catch {
-        // fail open
+  const started = Date.now();
+  let hintBlock = "";
+  let emittedCount = 0;
+  if (prompt.length >= 15 && !prompt.startsWith("/") && !TRIVIAL_RE.test(prompt)) {
+    try {
+      const res = await Promise.race([
+        searchCode(repoRoot, prompt.slice(0, 500), 4, cfg, { skipEvent: true }),
+        new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), 1800).unref()),
+      ]);
+      const lines = [HINT_HEADER];
+      let size = HINT_HEADER.length;
+      const recent = new Set(state.hints.map(({ key }) => key));
+      for (const hit of res.results || []) {
+        if (hit.score < 0.48 || !hit.file_path || !hit.symbol_name) continue;
+        const key = JSON.stringify([repoId, hit.file_path, hit.symbol_name, hit.start_line, hit.end_line]);
+        if (recent.has(key)) continue;
+        const line = `- ${hit.file_path}:L${hit.start_line}-${hit.end_line} (${hit.symbol_name})`;
+        if (size + line.length + 1 > MAX_HINT_CHARS) continue;
+        lines.push(line);
+        size += line.length + 1;
+        recent.add(key);
+        state.hints.push({ key, turn: state.turns });
+        if (++emittedCount === 2) break;
       }
+      if (emittedCount) hintBlock = lines.join("\n");
+    } catch {
+      // fail open
     }
   }
 
+  let nudge = "";
   if (state.turns >= 25 && !state.nudged) {
     state.nudged = true;
-    try {
-      const repoId = computeRepoId(repoRoot);
-      const mems = await Promise.race([
-        recentMemories(repoId, 2, cfg, true),
-        new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), 800)),
-      ]);
-      if (Array.isArray(mems)) {
-        parts.push(
-          `[team-memory] Session reached ${state.turns} turns — consider saving a concise handoff via save_memory before starting a fresh thread.`
-        );
-      }
-    } catch {
-      parts.push(
-        `[team-memory] Session reached ${state.turns} turns — consider saving a concise handoff via save_memory before starting a fresh thread.`
-      );
-    }
+    nudge = `[team-memory] Session reached ${state.turns} turns — consider saving a concise handoff via save_memory before starting a fresh thread.`;
   }
 
-  saveState(statePath, state);
-  if (!parts.length) noop();
+  if (statePath) saveState(statePath, state);
+  const context = [hintBlock, nudge].filter(Boolean).join("\n\n");
+  if (!context) noop();
+  recordEvent({
+    platform: "codex",
+    sessionId: convId || "default",
+    repoId,
+    event: hintBlock ? "code_hints" : "handoff_nudge",
+    latencyMs: Date.now() - started,
+    contextBytes: Buffer.byteLength(context, "utf8"),
+    detail: hintBlock ? `${emittedCount} hints emitted` : "",
+  });
 
   process.stdout.write(
     JSON.stringify({
       continue: true,
       hookSpecificOutput: {
         hookEventName: "UserPromptSubmit",
-        additionalContext: parts.join("\n\n"),
+        additionalContext: context,
       },
-    }) + "\n"
+    }) + "\n",
+    () => process.exit(0)
   );
 }
 

@@ -66,7 +66,7 @@ Switch to **`Live Session`** (`5s` auto-refresh) to monitor your Codex threads i
 - **Session Switcher:** Filter across all sessions or inspect a single thread (`Codex`, `AGY`, `DSH` badges + active dot).
 - **KPI Cards & SVG Charts:** Est. Tokens Saved, Read Guards & RTK Compressions, Memories & Code Searches, Avg Qdrant Latency (ms), **Token Savings Donut Chart**, and **12-Bucket Activity & Savings Timeline**.
 - **Operation Performance & Repo Footprint:** Latency bars per operation and chunk/memory ratios per repository.
-- **Live Event Stream & Inspector:** Click any hook or MCP call row to inspect its exact metadata and token savings.
+- **Live Event Stream & Inspector:** Click a hook or MCP call to inspect its metadata and any estimated savings. New Codex startup and prompt hook events record `contextBytes` in local telemetry when they add context. Memory retrieval events no longer receive fixed savings credits.
 
 ---
 
@@ -80,12 +80,16 @@ Switch to **`Live Session`** (`5s` auto-refresh) to monitor your Codex threads i
 ### Codex hooks
 | Event | Behavior |
 |---|---|
-| `SessionStart` | Injects `[team-memory]` brief via `hookSpecificOutput.additionalContext` + spawns detached repo indexer |
-| `UserPromptSubmit` | Injects matching AST symbol hints + 25-turn handoff reminder |
+| `SessionStart` | Injects up to two active memories within 400 characters and starts the detached repo indexer. Use `get_repo_context` for the full repo map. |
+| `UserPromptSubmit` | Adds up to two AST symbol locations within 320 characters, skips locations emitted in the last five turns, and provides a 25-turn handoff reminder. |
 | `PreToolUse` | Read guard on `Read`/`read_file` (blocks duplicate/oversized reads with symbol outline) + optional `rtk` compression on `Bash`/`shell` |
 | `PostToolUse` | Parses `apply_patch` / `Write` / `Edit` paths and updates Qdrant incrementally in the background |
 
 ---
+
+## Measure context changes
+
+From the repo root, run `node scripts/benchmark-codex-context.mjs <baseline-commit> <model> <reasoning-effort>`. The benchmark uses local Qdrant on port 6333 and existing file-backed Codex authentication. It runs a synthetic project in temporary Codex homes with isolated collections and compares cached input, uncached input, output tokens, and answer checks across nine paired trials.
 
 ## Troubleshooting
 
