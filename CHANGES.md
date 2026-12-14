@@ -1,16 +1,17 @@
 # Changelog
 
-## Unreleased — OpenCode & ZCode Harnesses, Dashboard Platform Support, and Docker Compose
+## v0.2.0 — OpenCode & ZCode Harnesses, Embedded RTK Compression, DSH Hook Fixes, and CI/Docker
 
 ### Summary of New Additions
 
 | # | Scope | Files Added / Modified | Summary |
 |---|---|---|---|
-| 1 | OpenCode Harness | `packages/opencodeqdrant-teamMemory/` | Added full OpenCode plugin package (MCP stdio server, OpenCode v2 `setup()` / v1 `server()` hooks, skills, rules, `install.sh`, `uninstall.sh`) |
+| 1 | OpenCode Harness | `packages/opencodeqdrant-teamMemory/` | Added full OpenCode plugin package (MCP stdio server, `tool.execute.before` Read & Bash file-dump guard, `tool.execute.after` embedded RTK compression & re-indexing, `chat.message` 400-char brief / 320-char hints / handoff nudges, skills, rules, `install.sh`, `uninstall.sh`) |
 | 2 | ZCode Harness | `packages/zcodeqdrant-teamMemory/` | Added full ZCode plugin package (MCP stdio server, strict-schema `SessionStart`/`UserPromptSubmit`/`PreToolUse`/`PostToolUse` process hooks, `.zcode-plugin/plugin.json`, skills, rules, `install.sh`, `uninstall.sh`) |
-| 3 | Dashboard UI | `packages/shared-core/config-ui-html.js`, `packages/dshqdrant-teamMemory/client.js` | Added dedicated platform badge styling for `opencode` (orange) and `zcode` (cyan) across both the standalone Web UI and DeepSeek Harness panel |
-| 4 | Docker Compose | `docker-compose.yml`, `.env.example`, `docker/Dockerfile.llama-embed` | Added persistent Qdrant + optional GPU `llama.cpp` embedding server (`--profile llama-embed`) with `restart: unless-stopped` and no hardcoded host paths |
-| 5 | Packaging, CI & Docs | `scripts/sync-and-pack.mjs`, `.github/workflows/release.yml`, `README.md`, `dist/README.md`, `tests/suite.test.mjs` | Extended `shared-core` parity sync, release archive builds, version checks, documentation, and automated tests to cover all 5 harnesses |
+| 3 | Embedded Compression & DSH Fixes | `packages/shared-core/compressor.js`, `packages/dshqdrant-teamMemory/index.js`, `packages/{agy,codex}qdrant-teamMemory/` | Added zero-dependency pure-JS RTK output compressor (`compressor.js` & `tm-compress.mjs`), bash file-dump guard, compact `getRepoContext`, fixed DSH `exec.arguments` / `{reason}` / `tools/post-execute` / cache-safe `agent/pre-step`, and resolved Codex semicolon-batched & marketplace hook paths |
+| 4 | Dashboard UI | `packages/shared-core/config-ui-html.js`, `packages/dshqdrant-teamMemory/client.js` | Added dedicated platform badge styling for `opencode` (orange) and `zcode` (cyan) and new hook toggles/telemetry filters across both the standalone Web UI and DeepSeek Harness panel |
+| 5 | Docker Compose | `docker-compose.yml`, `.env.example`, `docker/Dockerfile.llama-embed` | Added persistent Qdrant + optional GPU `llama.cpp` embedding server (`--profile llama-embed`) with `restart: unless-stopped` and no hardcoded host paths |
+| 6 | Packaging, CI & Docs | `scripts/sync-and-pack.mjs`, `.github/workflows/{ci,release}.yml`, `README.md`, `dist/README.md`, `tests/suite.test.mjs`, `packages/shared-core/test.mjs` | Extended `shared-core` parity sync, added CI workflow on `main`/PRs, updated release builds/version checks across all 5 harnesses, and expanded test suites (32/32 passing) |
 
 ---
 
@@ -51,4 +52,4 @@
 ## Verification
 
 - `node scripts/sync-and-pack.mjs --check` — passed across all **5** packages (`agyqdrant-teamMemory`, `codexqdrant-teamMemory`, `opencodeqdrant-teamMemory`, `zcodeqdrant-teamMemory`, `dshqdrant-teamMemory`).
-- `node --test tests/suite.test.mjs packages/shared-core/test.mjs` — **27 / 27 passed** (0 failures).
+- `node --test tests/suite.test.mjs packages/shared-core/test.mjs` — **32 / 32 passed** (0 failures).

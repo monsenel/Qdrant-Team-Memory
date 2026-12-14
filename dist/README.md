@@ -1,13 +1,13 @@
 # Install from release archives
 
-Download the archive for your harness from [GitHub Releases](https://github.com/pouyaSamie/Qdrant-Team-Memory/releases/latest). Each release includes `SHA256SUMS` with the archive checksums. The examples use version `0.1.0`.
+Download the archive for your harness from [GitHub Releases](https://github.com/pouyaSamie/Qdrant-Team-Memory/releases/latest). Each release includes `SHA256SUMS` with the archive checksums. The examples use version `0.2.0`.
 
 ## Codex
 
-Download `codexqdrant-teamMemory-0.1.0.tar.gz` and run:
+Download `codexqdrant-teamMemory-0.2.0.tar.gz` and run:
 
 ```sh
-tar -xzf codexqdrant-teamMemory-0.1.0.tar.gz
+tar -xzf codexqdrant-teamMemory-0.2.0.tar.gz
 cd codexqdrant-teamMemory
 bash install.sh
 ```
@@ -16,10 +16,10 @@ The ZIP contains the same plugin files. Reopen Codex after installation. [Codex 
 
 ## Antigravity
 
-Download `agyqdrant-teamMemory-0.1.0.tar.gz` and run:
+Download `agyqdrant-teamMemory-0.2.0.tar.gz` and run:
 
 ```sh
-tar -xzf agyqdrant-teamMemory-0.1.0.tar.gz
+tar -xzf agyqdrant-teamMemory-0.2.0.tar.gz
 cd agyqdrant-teamMemory
 bash install.sh
 ```
@@ -28,10 +28,10 @@ The ZIP contains the same plugin files. Reopen Antigravity after installation. [
 
 ## OpenCode
 
-Download `opencodeqdrant-teamMemory-0.1.0.tar.gz` and run:
+Download `opencodeqdrant-teamMemory-0.2.0.tar.gz` and run:
 
 ```sh
-tar -xzf opencodeqdrant-teamMemory-0.1.0.tar.gz
+tar -xzf opencodeqdrant-teamMemory-0.2.0.tar.gz
 cd opencodeqdrant-teamMemory
 bash install.sh
 ```
@@ -40,10 +40,10 @@ The ZIP contains the same plugin files. Reopen OpenCode after installation. [Ope
 
 ## ZCode
 
-Download `zcodeqdrant-teamMemory-0.1.0.tar.gz` and run:
+Download `zcodeqdrant-teamMemory-0.2.0.tar.gz` and run:
 
 ```sh
-tar -xzf zcodeqdrant-teamMemory-0.1.0.tar.gz
+tar -xzf zcodeqdrant-teamMemory-0.2.0.tar.gz
 cd zcodeqdrant-teamMemory
 bash install.sh
 ```
@@ -52,10 +52,10 @@ The ZIP contains the same plugin files. Reopen ZCode after installation. [ZCode 
 
 ## DeepSeek Harness
 
-Download `dshqdrant-teamMemory-0.1.0.tgz` and run:
+Download `dshqdrant-teamMemory-0.2.0.tgz` and run:
 
 ```sh
-dsh plugin --profile web add "$PWD/dshqdrant-teamMemory-0.1.0.tgz"
+dsh plugin --profile web add "$PWD/dshqdrant-teamMemory-0.2.0.tgz"
 ```
 
 Replace `web` if you use a different profile. In DeepSeek Harness Desktop, use **Plugins → Add plugin** and select the `.tgz`. The optional ZIP contains the same `.tgz` and both installation guides. Restart the harness after installation. [DeepSeek Harness setup guide](../packages/dshqdrant-teamMemory/README.md)
