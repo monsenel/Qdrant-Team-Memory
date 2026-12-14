@@ -22,14 +22,16 @@ Search indexed project code and recall saved memories in Antigravity. The plugin
 
 ## Configure Qdrant
 
-Once Antigravity loads the MCP server, the **Live Session & Configuration Dashboard** starts automatically at:
+Once Antigravity loads the MCP server, the standalone **Live Session & Configuration Dashboard** starts in the background at:
 
 - **`http://127.0.0.1:8769`**
 
-You can also launch it manually anytime in any terminal:
+It runs independently of Antigravity. You can start, inspect, restart, or stop it anytime from any terminal:
 
 ```sh
-node ~/.gemini/config/plugins/agyqdrant-teamMemory/bin/config-ui.mjs
+node ~/.gemini/config/plugins/agyqdrant-teamMemory/bin/config-ui.mjs status
+node ~/.gemini/config/plugins/agyqdrant-teamMemory/bin/config-ui.mjs restart
+node ~/.gemini/config/plugins/agyqdrant-teamMemory/bin/config-ui.mjs stop
 ```
 
 ### Quick setup
@@ -57,7 +59,7 @@ The **`Live Session`** tab (auto-refreshes every 5s) shows estimated token savin
 
 ## Hooks & MCP Tools Reference
 
-### MCP Tools (`agyqdrant-teammemory_qdrant`)
+### MCP Tools (`agyqdrant-teamMemory_qdrant`)
 - `get_repo_context` — Repo map + git branch/recent commits + top 5 active memories
 - `search_code` — Semantic AST symbol search returning file + line ranges
 - `get_symbol` — Compact `## Symbols` outline or numbered symbol slice
