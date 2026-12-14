@@ -16,10 +16,11 @@ Then restart **OpenCode Desktop / CLI**.
 
 ## Upgrades & OpenCode UI Persistence
 
-- **Survives OpenCode CLI & UI upgrades:** OpenCode CLI (`~/.opencode/bin/`) and OpenCode Desktop UI (`~/.config/ai.opencode.desktop/cli/`) store their app binaries separately from your user config. Plugins (`~/.config/opencode/plugins/opencodeqdrant-teamMemory.js`), MCP config (`~/.config/opencode/opencode.json` under `mcp.servers["qdrant-teammemory"]`), skills, `AGENTS.md`, and shared Qdrant settings (`~/.config/qdrant-team-memory/`) stay untouched when you install or upgrade OpenCode Desktop or CLI.
+- **Survives OpenCode CLI & UI upgrades:** OpenCode CLI (`~/.opencode/bin/`) and OpenCode Desktop UI (`~/.config/ai.opencode.desktop/cli/`) store their app binaries separately from your user config. Plugins (`~/.config/opencode/plugins/opencodeqdrant-teamMemory.js`), MCP config (`~/.config/opencode/opencode.json` under `mcp["qdrant-teammemory"]`), skills, `AGENTS.md`, and shared Qdrant settings (`~/.config/qdrant-team-memory/`) stay untouched when you install or upgrade OpenCode Desktop or CLI.
 - **Upgrading the plugin itself:** Re-run `bash install.sh` from a new archive or checkout to refresh the plugin files in `~/.config/opencode/qdrant-team-memory/` without overwriting `~/.config/qdrant-team-memory/config.json` or `allow.txt`.
 - **Verify live wiring:**
-  - `opencode debug config` should include `mcp.servers["qdrant-teammemory"]` with `"disabled": false`.
+  - `opencode mcp list` should show `✓ qdrant-teammemory  connected`.
+  - `opencode debug config` should include `mcp["qdrant-teammemory"]` with `"type": "local"`.
   - `~/.local/share/opencode/log/opencode.log` should show `message="mcp connected" server=qdrant-teammemory tools=7` and `msg="loading plugin" id=.../opencodeqdrant-teamMemory.js` after restarting OpenCode.
 
 ## Clean Uninstall
