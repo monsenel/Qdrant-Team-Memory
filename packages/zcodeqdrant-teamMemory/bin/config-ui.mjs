@@ -4,6 +4,6 @@ import { fileURLToPath } from "node:url";
 import { runConfigUiCli } from "../core/http-api.js";
 
 void runConfigUiCli({
-  uiTitle: "zcodeqdrant-teamMemory",
+  uiTitle: "Qdrant Team Memory",
   scriptPath: fileURLToPath(import.meta.url),
 });

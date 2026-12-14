@@ -160,18 +160,25 @@ function categoryForEvent(ev) {
   }
 }
 
-function eventRawTokens(ev) {
-  if (Number(ev.rawTokensEst) > 0) return Math.round(Number(ev.rawTokensEst));
-  const m = String(ev.detail || "").match(/\((\d+)\s*->\s*(\d+)\s*chars\)/);
-  if (m) return Math.round(Number(m[1]) / 4);
+function eventMeasuredTokens(ev) {
   const saved = Math.max(0, Number(ev.tokensSavedEst || 0));
-  if (saved <= 0) return 0;
-  return saved + Math.round(Math.max(0, Number(ev.contextBytes || 0)) / 4);
+  if (Number(ev.rawTokensEst) > 0) {
+    return { raw: Math.round(Number(ev.rawTokensEst)), saved };
+  }
+  const m = String(ev.detail || "").match(/\((\d+)\s*->\s*(\d+)\s*chars\)/);
+  if (m) {
+    return { raw: Math.round(Number(m[1]) / 4), saved };
+  }
+  if (ev.event === "read_guard_dup" || ev.event === "bash_read_guard_dup") {
+    return { raw: saved, saved };
+  }
+  return { raw: 0, saved: 0 };
 }
 
 function computeNetTokenMetrics({
   tokensSavedEst = 0,
   rawTokensEst = 0,
+  measuredSavedEst = 0,
   contextBytes = 0,
   inputTokens = 0,
   cachedTokens = 0,
@@ -183,6 +190,7 @@ function computeNetTokenMetrics({
   const inp = Math.max(0, Number(inputTokens || 0));
   const cached = Math.max(0, Number(cachedTokens || 0));
   const raw = Math.max(0, Number(rawTokensEst || 0));
+  const mSaved = Math.max(0, Number(measuredSavedEst || 0));
   const denom = inp + netTokensSavedEst;
   const netSavingsPct =
     inp > 0 && denom > 0
@@ -194,7 +202,7 @@ function computeNetTokenMetrics({
     baselineSource === "actual"
       ? netSavingsPct
       : raw > 0
-        ? Math.max(0, Math.min(100, Math.round((saved / raw) * 1000) / 10))
+        ? Math.max(0, Math.min(100, Math.round((mSaved / raw) * 1000) / 10))
         : null;
   return {
     contextBytes: bytes,
@@ -300,6 +308,7 @@ export function readTelemetry({ sessionId = "", limit = 300 } = {}) {
         eventCount: 0,
         tokensSavedEst: 0,
         rawTokensEst: 0,
+        measuredSavedEst: 0,
         contextBytes: 0,
         inputTokens: 0,
         cachedTokens: 0,
@@ -321,7 +330,9 @@ export function readTelemetry({ sessionId = "", limit = 300 } = {}) {
     }
     s.eventCount += 1;
     s.tokensSavedEst += Number(ev.tokensSavedEst || 0);
-    s.rawTokensEst += eventRawTokens(ev);
+    const meas = eventMeasuredTokens(ev);
+    s.rawTokensEst += meas.raw;
+    s.measuredSavedEst += meas.saved;
     s.contextBytes += Math.max(0, Number(ev.contextBytes || 0));
     s.inputTokens += Math.max(0, Number(ev.inputTokens || 0));
     s.cachedTokens += Math.max(0, Number(ev.cachedTokens || 0));
@@ -375,6 +386,7 @@ export function readTelemetry({ sessionId = "", limit = 300 } = {}) {
     totalEvents: scoped.length,
     tokensSavedEst: 0,
     rawTokensEst: 0,
+    measuredSavedEst: 0,
     contextBytes: 0,
     inputTokens: 0,
     cachedTokens: 0,
@@ -407,7 +419,9 @@ export function readTelemetry({ sessionId = "", limit = 300 } = {}) {
   for (const ev of scoped) {
     const tok = Number(ev.tokensSavedEst || 0);
     summary.tokensSavedEst += tok;
-    summary.rawTokensEst += eventRawTokens(ev);
+    const meas = eventMeasuredTokens(ev);
+    summary.rawTokensEst += meas.raw;
+    summary.measuredSavedEst += meas.saved;
     summary.contextBytes += Math.max(0, Number(ev.contextBytes || 0));
     summary.inputTokens += Math.max(0, Number(ev.inputTokens || 0));
     summary.cachedTokens += Math.max(0, Number(ev.cachedTokens || 0));
@@ -475,13 +489,16 @@ export function readTelemetry({ sessionId = "", limit = 300 } = {}) {
   const byPlatform = {};
   let lifetimeTokens = 0;
   let lifetimeRawTokens = 0;
+  let lifetimeMeasuredSaved = 0;
   let lifetimeContextBytes = 0;
   let lifetimeInputTokens = 0;
   let lifetimeCachedTokens = 0;
   for (const ev of all) {
     const tok = Number(ev.tokensSavedEst || 0);
     lifetimeTokens += tok;
-    lifetimeRawTokens += eventRawTokens(ev);
+    const meas = eventMeasuredTokens(ev);
+    lifetimeRawTokens += meas.raw;
+    lifetimeMeasuredSaved += meas.saved;
     lifetimeContextBytes += Math.max(0, Number(ev.contextBytes || 0));
     lifetimeInputTokens += Math.max(0, Number(ev.inputTokens || 0));
     lifetimeCachedTokens += Math.max(0, Number(ev.cachedTokens || 0));
@@ -498,6 +515,7 @@ export function readTelemetry({ sessionId = "", limit = 300 } = {}) {
     ...computeNetTokenMetrics({
       tokensSavedEst: lifetimeTokens,
       rawTokensEst: lifetimeRawTokens,
+      measuredSavedEst: lifetimeMeasuredSaved,
       contextBytes: lifetimeContextBytes,
       inputTokens: lifetimeInputTokens,
       cachedTokens: lifetimeCachedTokens,

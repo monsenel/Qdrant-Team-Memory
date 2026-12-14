@@ -1237,6 +1237,19 @@ test("telemetry tracks emitted context overhead, inputTokens, cachedTokens, and 
     const rtkTel = readTelemetry({ sessionId: "s-rtk" });
     assert.equal(rtkTel.summary.baselineTokensEst, 1000);
     assert.equal(rtkTel.summary.savingsPct, 50);
+
+    // Heuristic-only code_hints without rawTokensEst does not fabricate a baseline %
+    clearTelemetry();
+    recordEvent({
+      platform: "antigravity",
+      sessionId: "s-heur",
+      event: "code_hints",
+      tokensSavedEst: 750,
+      contextBytes: 260,
+    });
+    const heurTel = readTelemetry({ sessionId: "s-heur" });
+    assert.equal(heurTel.summary.baselineTokensEst, 0);
+    assert.equal(heurTel.summary.savingsPct, null);
   } finally {
     env.cleanup();
   }
