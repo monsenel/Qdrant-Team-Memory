@@ -826,6 +826,71 @@ describe("Hooks, Telemetry, MCP & DSH Plugin", () => {
     assert.equal(ocMcp.status, 0);
     const msgs = ocMcp.stdout.trim().split("\n").map((l) => JSON.parse(l));
     assert.equal(msgs[1].result.tools.length, 7);
+
+    // Verify OpenCode server({ directory }) hooks: bash guard, embedded compression, chat.message brief
+    const srv = await ocPlugin.server({ directory: ocDir });
+    assert.equal(typeof srv["tool.execute.before"], "function");
+    assert.equal(typeof srv["tool.execute.after"], "function");
+    assert.equal(typeof srv["chat.message"], "function");
+
+    await srv["tool.execute.before"](
+      { tool: "bash", sessionID: "oc-s2" },
+      { args: { command: "head -40 big.js" } }
+    );
+    await assert.rejects(
+      () =>
+        srv["tool.execute.before"](
+          { tool: "bash", sessionID: "oc-s2" },
+          { args: { command: "cat big.js" } }
+        ),
+      /Large unbounded read/
+    );
+
+    const verboseTestOut =
+      Array.from({ length: 70 }, (_, i) => `✓ test_${i} passed`).join("\n") + "\nTests: 70 passed";
+    const afterOut = { output: verboseTestOut };
+    await srv["tool.execute.after"](
+      { tool: "bash", sessionID: "oc-s2", args: { command: "npx vitest run" } },
+      afterOut
+    );
+    assert.ok(afterOut.output.includes("passing test lines collapsed"));
+    assert.ok(afterOut.output.length < verboseTestOut.length);
+
+    const bypassOut = { output: verboseTestOut };
+    await srv["tool.execute.after"](
+      { tool: "bash", sessionID: "oc-s2", args: { command: "RTK_BYPASS=1 npx vitest run" } },
+      bypassOut
+    );
+    assert.equal(bypassOut.output, verboseTestOut);
+
+    const chatOut = { parts: [{ type: "text", text: "Please review big.js" }] };
+    await srv["chat.message"]({ sessionID: "oc-s2" }, chatOut);
+    const briefPart = chatOut.parts.find((p) => p.synthetic && p.text.includes("[team-memory] repo="));
+    assert.ok(briefPart);
+    assert.ok(briefPart.text.length <= 440);
+
+    // Verify OpenCode install.sh & uninstall.sh use mcp.servers schema
+    const fakeOc = path.join(TMP, "fake-opencode-cfg");
+    fs.mkdirSync(fakeOc, { recursive: true });
+    fs.writeFileSync(path.join(fakeOc, "opencode.json"), JSON.stringify({ model: "test" }) + "\n");
+    const ocInst = spawnSync("bash", [path.join(OPENCODE_ROOT, "install.sh")], {
+      encoding: "utf8",
+      env: { ...process.env, OPENCODE_CONFIG_DIR: fakeOc, QDRANT_TEAM_MEMORY_CONFIG_DIR: CFG_DIR },
+    });
+    assert.equal(ocInst.status, 0);
+    const ocJson = JSON.parse(fs.readFileSync(path.join(fakeOc, "opencode.json"), "utf8"));
+    assert.equal(ocJson.mcp?.servers?.["qdrant-teammemory"]?.type, "local");
+    assert.ok(Array.isArray(ocJson.mcp?.servers?.["qdrant-teammemory"]?.command));
+    assert.equal(ocJson.mcp?.["qdrant-teammemory"], undefined);
+
+    const ocUninst = spawnSync("bash", [path.join(fakeOc, "qdrant-team-memory", "uninstall.sh")], {
+      encoding: "utf8",
+      env: { ...process.env, OPENCODE_CONFIG_DIR: fakeOc },
+    });
+    assert.equal(ocUninst.status, 0);
+    const ocJsonAfter = JSON.parse(fs.readFileSync(path.join(fakeOc, "opencode.json"), "utf8"));
+    assert.equal(ocJsonAfter.mcp, undefined);
+    assert.equal(ocJsonAfter.model, "test");
   });
 
   it("supports ZCode MCP, strict hook JSON, install/uninstall, and dashboard zcode badge", async () => {
