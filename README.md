@@ -1,88 +1,110 @@
 # Qdrant Team Memory
 
-Qdrant-backed plugins that give Codex, Antigravity, OpenCode, ZCode, and DeepSeek Harness shared project memory and semantic code search across sessions.
+Give your coding assistant a searchable index of your project and a record of decisions that survives a new chat. Codex, Antigravity, OpenCode, ZCode and DeepSeek Harness can share the same Qdrant collections.
 
-## Install
+Use it to find a function by purpose, read a single symbol, or pick up a task in another assistant. The plugins also reduce repetitive file reads and verbose shell output. A local dashboard shows what each session saved and what the plugin added to context.
 
-You need Node.js 20 or later, your harness, and a running [Qdrant instance](https://qdrant.tech/documentation/quickstart/) (or run `docker compose up -d` using the included [docker-compose.yml](docker-compose.yml)). On the same machine, all five plugins share their Qdrant settings and workspace allowlist.
+[Download a release](https://github.com/pouyaSamie/Qdrant-Team-Memory/releases/latest) · [Archive installation](dist/README.md) · [Read the dashboard](#read-the-dashboard) · [Data handling](#data-handling)
 
-| Harness | Download or install | Setup guide |
-| --- | --- | --- |
-| Codex | [Codex archive](https://github.com/pouyaSamie/Qdrant-Team-Memory/releases/latest) or the marketplace catalog below | [Codex guide](packages/codexqdrant-teamMemory/README.md) |
-| Antigravity | [Antigravity archive](https://github.com/pouyaSamie/Qdrant-Team-Memory/releases/latest) | [Antigravity guide](packages/agyqdrant-teamMemory/README.md) |
-| OpenCode | [OpenCode archive](https://github.com/pouyaSamie/Qdrant-Team-Memory/releases/latest) | [OpenCode guide](packages/opencodeqdrant-teamMemory/README.md) |
-| ZCode | [ZCode archive](https://github.com/pouyaSamie/Qdrant-Team-Memory/releases/latest) | [ZCode guide](packages/zcodeqdrant-teamMemory/README.md) |
-| DeepSeek Harness | [npm package](https://www.npmjs.com/package/dshqdrant-teammemory) or [release archive](https://github.com/pouyaSamie/Qdrant-Team-Memory/releases/latest) | [DeepSeek Harness guide](packages/dshqdrant-teamMemory/README.md) |
+## Quick start
 
-For Codex, add the GitHub-backed catalog and install the plugin:
+You need **Node.js 20+**, a supported assistant and a running [Qdrant instance](https://qdrant.tech/documentation/quickstart/). Node.js 24 is recommended for development and OpenCode's optional SQLite usage lookup.
+
+### 1. Start Qdrant
+
+If you already have a Qdrant endpoint, skip this step. For a local instance, install Docker with Compose and run the following commands.
+
+```sh
+git clone https://github.com/pouyaSamie/Qdrant-Team-Memory.git
+cd Qdrant-Team-Memory
+docker compose up -d qdrant
+curl -fsS http://127.0.0.1:6333/readyz
+```
+
+The included [Compose file](docker-compose.yml) binds Qdrant to localhost and keeps its data in a named volume. No GPU is required for the built-in embedder.
+
+### 2. Install one plugin
+
+Choose the guide for your assistant. To use the latest code on `main`, run the matching command from the repository root. The Bash installers copy files into your user configuration. Restart your assistant after installation.
+
+| Assistant | Install from a checkout |
+| --- | --- |
+| [Codex](packages/codexqdrant-teamMemory/README.md) | `bash packages/codexqdrant-teamMemory/install.sh` |
+| [Antigravity](packages/agyqdrant-teamMemory/README.md) | `bash packages/agyqdrant-teamMemory/install.sh` |
+| [OpenCode](packages/opencodeqdrant-teamMemory/README.md) | `bash packages/opencodeqdrant-teamMemory/install.sh` |
+| [ZCode](packages/zcodeqdrant-teamMemory/README.md) | `bash packages/zcodeqdrant-teamMemory/install.sh` |
+| [DeepSeek Harness](packages/dshqdrant-teamMemory/README.md) | Run `node scripts/sync-and-pack.mjs` and install the generated `.tgz` using the linked guide. |
+
+**Codex marketplace** users can also install directly from GitHub.
 
 ```sh
 codex plugin marketplace add pouyaSamie/Qdrant-Team-Memory
 codex plugin add codexqdrant-teammemory@qdrant-team-memory
 ```
 
-For DeepSeek Harness, install from npm and restart the harness:
+**DeepSeek Harness** users can install the [published npm package](https://www.npmjs.com/package/dshqdrant-teammemory). Replace `web` with your profile.
 
 ```sh
 dsh plugin --profile web add dshqdrant-teammemory
 ```
 
-See the [archive installation guide](dist/README.md) for the filenames and commands to use with release downloads.
+### 3. Connect and allow a project
 
-## Configure your workspace
+1. Open the [local dashboard](http://127.0.0.1:8769) after your assistant starts. In DeepSeek Harness, open **Team Memory**.
+2. In **Configuration**, set the Qdrant URL and API key if required. Choose an embedding provider, test the connection and save. Select `builtin` for local embeddings without another service.
+3. In **Allowlist**, add the project root. A parent rule covers subfolders, so exclude any folders you want to keep out of the index.
+4. Open the project in your assistant and ask it to index the repository. Check **Repositories** for indexed chunks.
 
-1. Reopen your harness. In Codex, Antigravity, OpenCode, or ZCode, the plugin starts the standalone **Config & Live Session Web UI** in the background at `http://127.0.0.1:8769`. In DeepSeek Harness, open **Team Memory**.
-2. Under **Configuration**, enter your Qdrant endpoint and an API key if required. Test the connection and save.
-3. Under **Allowlist**, add the project folder you want to index. Adding a parent folder includes its subfolders. Use an exclude rule to omit a subfolder.
-4. Open an allowlisted project. Try asking the assistant to find a function or recall a project decision.
+### 4. Try it in two chats
 
-### Live Session & Config Web UI
+In a project that handles user sign-in, for example, try these prompts.
 
-![Live Session & Token Savings Dashboard](assets/live-dashboard.png)
+> Use search_code to find where sign-in sessions expire. Use get_symbol to show just the function that checks expiry.
 
-Open **`http://127.0.0.1:8769`** in any browser to inspect live savings and manage Qdrant:
+> Use save_memory to record a handoff that we are reviewing session expiry and still need to check the tests.
 
-- **Live Session:** Filter by **All Sessions** or click any session pill (`antigravity`, `opencode`, `codex`, `zcode`, `dsh`) to scope the **Token Savings Spotlight** (saved tokens, `%` of baseline, net overhead, cost avoided, and category breakdown), timeline, and event inspector.
-- **Configuration & Allowlist:** Update Qdrant URL/API key, embedding provider (`auto`, `ollama`, `openai`, `builtin`), hook toggles, and workspace allowlist/exclude rules.
-- **Repositories & Memories:** Inspect indexed chunks per repository and browse or prune stored memories.
+Open a new chat in the same repository and ask the assistant to use `search_memory` to recall the latest handoff. You can review or delete that example in **Memories**.
 
-The Web UI runs as a detached background process independent of your IDE/CLI. Manage it anytime from any terminal:
+## Read the dashboard
 
-```sh
-# Start in foreground, or manage the background daemon:
-node ~/.gemini/config/plugins/agyqdrant-teamMemory/bin/config-ui.mjs status
-node ~/.gemini/config/plugins/agyqdrant-teamMemory/bin/config-ui.mjs restart
-node ~/.gemini/config/plugins/agyqdrant-teamMemory/bin/config-ui.mjs stop
-```
-*(In Codex, OpenCode, or ZCode, replace `agyqdrant-teamMemory` with that plugin's installed `bin/config-ui.mjs` path, or pass `PORT=<port>` to use a custom port.)*
+![Live Session dashboard showing 10,000 net tokens saved, 20% estimated input savings and 74.2% intercepted output reduction with sample sessions](assets/live-dashboard.png)
 
-> **OpenCode CLI & OpenCode Desktop UI upgrades:** Both OpenCode CLI (`~/.opencode/bin/`) and OpenCode Desktop UI (`~/.config/ai.opencode.desktop/`) keep their own binaries separate from user configuration in `~/.config/opencode/` and `~/.config/qdrant-team-memory/`. Upgrading or installing OpenCode UI/CLI preserves the plugin, MCP registration, and allowlist automatically.
+Select a session to see its estimates, or choose **All Sessions** for the retained telemetry. The example above uses sample data.
 
-## Token-efficiency & guardrails
+| Metric | How to read it |
+| --- | --- |
+| **Est. net tokens saved** | Gross avoided tokens minus context added by the plugin. In the example, 10,450 − 450 = 10,000. A negative result means the plugin added more than it saved. |
+| **Est. input savings** | Net savings divided by estimated input without the plugin. With 40,000 uncached input tokens and 10,000 saved, the estimate is 10,000 ÷ 50,000 = **20%**. Cached tokens are excluded. |
+| **Intercepted output reduction** | Savings on outputs with an available size baseline divided by their raw size. In the example, 9,650 ÷ 13,000 = **74.2%**. This covers only the intercepted outputs. |
+| **Gross savings breakdown** | Each category's share of gross savings. A category showing 100% contributed all the recorded savings. |
+| **Memories & Searches** | Counts saved memories, recall events, code searches and automatic hint injections. Connecting the MCP server alone adds no activity. |
 
-- **Embedded RTK-style output compression:** Zero-dependency pure-JS compressor strips ANSI/progress noise, collapses passing test output while preserving failures/stack traces, trims verbose diffs/listings, and caps oversized command output (`RTK_BYPASS=1` returns raw output). Runs in-process on DeepSeek Harness and OpenCode, and via `tm-compress.mjs` fallback (alongside external `rtk` when installed) on Antigravity and Codex.
-- **Read & Bash file-dump guard:** Catches duplicate unchanged full reads and unbounded reads (`read` plus shell `cat`/`nl`/`head`/`tail`/`sed`) on >400-line allowlisted files, returning a compact AST skeleton and steering to `get_symbol` or bounded slices (retrying once is allowed).
-- **Cache-safe context & handoffs:** Injects ≤400-character startup briefs, ≤320-character deduplicated code hints, and long-session handoff nudges without mutating system prompts.
+**Unavailable** means the required measurements are missing or the baseline is invalid. The input percentage requires host usage for every selected session. An assistant can report compressed output sizes without reporting total input. Hints and command rewrites alone cannot establish raw output size. Estimates use approximate token counts and heuristic savings for some events. Billing depends on your actual model, caching and provider.
+
+## Troubleshooting and upgrades
+
+- **No results** — Check Qdrant connectivity, the allowlist and the repository index. Use the same embedding provider, model and vector dimension across clients sharing a collection.
+- **OpenCode shows no memory activity** — Run `opencode mcp list`, check that `qdrant-teammemory` is connected, then ask for an explicit `search_code` or `search_memory` call in the selected session.
+- **Need the full output** — Request a bounded file slice or a symbol. Prefix a shell command with `RTK_BYPASS=1` to bypass embedded compression.
+- **Old dashboard after upgrading** — Update each installed plugin using its guide and restart the assistant. The standalone dashboard can outlive the assistant. Restart it using the updated plugin's script. For a default OpenCode installation, run `node ~/.config/opencode/qdrant-team-memory/bin/config-ui.mjs restart`.
 
 ## Data handling
 
-The plugin sends code vectors, snippets, and saved memory content to the Qdrant endpoint you configure. Embedding providers receive the text they embed. Choose the built-in provider for on-device embedding. Use the same provider, model, and vector dimension across harnesses sharing a collection.
+Qdrant receives code vectors, snippets and saved memory content. The selected embedding provider receives the text it embeds. Only allow projects you intend to share with those services.
 
-Local settings and the allowlist live in `~/.config/qdrant-team-memory/`. Local telemetry lives in `~/.cache/qdrant-team-memory/telemetry.jsonl` and can include file paths, query excerpts, or excerpts from saved memories. The dashboard reports token savings as estimates.
+Settings and allowlist rules live in `~/.config/qdrant-team-memory/`. Local telemetry in `~/.cache/qdrant-team-memory/telemetry.jsonl` can include file paths, queries and memory excerpts. Review logs before sharing them. Telemetry periodically trims the log to 1,500 events once it exceeds 2,000.
 
-## Build and test from source
+When OpenCode usage events are missing, the dashboard can read session token counters from the local OpenCode database in read-only mode. Set `QDRANT_TM_DISABLE_HOST_DB=1` in the dashboard process environment to disable this lookup.
 
-Clone the repository and run from its root:
+## Development
+
+Use Node.js 24 to match CI. Edit shared behavior in `packages/shared-core/`. The packaging script copies it into all five plugins. Run these commands from the repository root.
 
 ```sh
+node scripts/sync-and-pack.mjs
 node scripts/sync-and-pack.mjs --check
-node --test tests/suite.test.mjs
-node --test packages/shared-core/test.mjs
+node --test tests/suite.test.mjs packages/shared-core/test.mjs
 node scripts/sync-and-pack.mjs --archives
 ```
 
-The canonical implementation lives in `packages/shared-core/`. The packaging script copies it into each plugin and writes the archives to `dist/`. Archive builds use `tar` and `zip`. The shared-core suite exercises live Qdrant when a local instance is reachable.
-
-## Publish a release
-
-Set the new version in all five plugin manifests (`packages/agyqdrant-teamMemory/plugin.json`, `packages/codexqdrant-teamMemory/.codex-plugin/plugin.json`, `packages/opencodeqdrant-teamMemory/package.json`, `packages/zcodeqdrant-teamMemory/.zcode-plugin/plugin.json`, `packages/dshqdrant-teamMemory/package.json`) and push a matching `vX.Y.Z` tag. `.github/workflows/ci.yml` runs parity, tests, and archive builds on every push to `main` and pull request; `.github/workflows/release.yml` publishes GitHub release archives and `dshqdrant-teammemory` to npm using [Trusted Publishing](https://docs.npmjs.com/trusted-publishers/).
+The shared-core tests exercise temporary Qdrant collections when a local instance is reachable. Archive builds require `tar` and `zip` and write to `dist/`. Verify the resulting files with `(cd dist && sha256sum -c SHA256SUMS)`. See the [CI workflow](.github/workflows/ci.yml), [release workflow](.github/workflows/release.yml) and [changelog](CHANGES.md).
