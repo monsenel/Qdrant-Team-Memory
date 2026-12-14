@@ -66,6 +66,8 @@ export function renderConfigUiHtml(title = "agyqdrant-teamMemory") {
   .grid2 > .card { margin-bottom: 0; }
   .card-title { font-weight: 600; margin: 0 0 10px; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
   .sess-bar { display: flex; flex-wrap: wrap; gap: 7px; align-items: center; margin-bottom: 14px; }
+  .session-picker { display:flex; gap:9px; align-items:center; font-size:12px; margin:0 0 14px; }
+  .session-picker select { width:auto; max-width:100%; min-width:0; padding:7px 10px; background:var(--surface); color:var(--text); border:1px solid var(--border); border-radius:7px; }
   .sess-pill {
     display: inline-flex; align-items: center; gap: 7px; padding: 5px 11px; border-radius: 999px;
     background: var(--surface); border: 1px solid var(--border); color: var(--muted); cursor: pointer; font-size: 12px;
@@ -176,6 +178,7 @@ let state = {
   memories: [],
   tab: 'live',
   tabInit: false,
+  selectedPlatform: '',
   selectedSession: '',
   evFilter: 'all',
   selectedEvent: null,
@@ -237,9 +240,22 @@ function toggleAuto() {
 async function refreshAll(silent = false) {
   try {
     const requestedSession = state.selectedSession;
-    const q = requestedSession ? '?session_id=' + encodeURIComponent(state.selectedSession) : '';
+    const requestedPlatform = state.selectedPlatform;
+    const params = new URLSearchParams();
+    if (requestedPlatform) params.set('platform', requestedPlatform);
+    if (requestedSession) params.set('session_id', requestedSession);
+    const q = params.size ? '?' + params : '';
     const [ov, tel] = await Promise.all([api('/overview'), api('/telemetry' + q)]);
-    if (requestedSession !== state.selectedSession) return;
+    if (requestedSession !== state.selectedSession || requestedPlatform !== state.selectedPlatform) return;
+    if (requestedSession && !tel.currentSession) {
+      state.selectedSession = '';
+      return refreshAll(silent);
+    }
+    if (requestedPlatform && !tel.platforms?.some(p => p.platform === requestedPlatform)) {
+      state.selectedPlatform = '';
+      state.selectedSession = '';
+      return refreshAll(silent);
+    }
     state.overview = ov;
     state.telemetry = tel;
     if (!state.tabInit) {
@@ -276,7 +292,7 @@ function renderPills() {
     '<span class="pill"><span class="dot ' + (qOk ? 'ok' : 'bad') + '"></span>Qdrant: ' + esc(ov.config?.qdrantUrl || '') + (qOk ? ' (Connected)' : ' (Offline)') + '</span>' +
     '<span class="pill"><span class="dot ' + (emb.ok ? 'ok' : 'warn') + '"></span>Embedder: ' + esc(emb.activeProvider || emb.provider || 'auto') + ' (' + esc(emb.model || '') + ')</span>' +
     '<span class="pill"><span class="dot ok"></span>Hooks Active: ' + activeHooks + ' / ' + totalHooks + '</span>' +
-    '<span class="pill"><span class="dot ok"></span>Tracked Sessions: ' + ((state.telemetry?.sessions || []).length) + '</span>';
+    '<span class="pill"><span class="dot ok"></span>Platforms: ' + ((state.telemetry?.platforms || []).length) + '</span>';
 }
 
 function renderDonutSvg(breakdown) {
@@ -357,7 +373,9 @@ function renderSavings(sum, scope) {
   const net = sum.netTokensSavedEst ?? 0;
   const gross = sum.tokensSavedEst || 0;
   const overhead = sum.emittedContextTokensEst || 0;
-  const input = sum.netSavingsPct;
+  const partial = sum.missingUsageSessions > 0 && sum.coveredSessions > 0;
+  const input = partial ? sum.coveredNetSavingsPct : sum.netSavingsPct;
+  const coverage = sum.coveredSessions + ' of ' + (sum.coveredSessions + sum.missingUsageSessions) + ' sessions';
   const reduction = sum.interceptedSavingsPct;
   const missing = sum.inputTokens > 0 && sum.missingUsageSessions
     ? 'Host input missing for '+sum.missingUsageSessions+(sum.missingUsageSessions === 1 ? ' session' : ' sessions')
@@ -365,8 +383,9 @@ function renderSavings(sum, scope) {
   return '<div class="eyebrow" style="color:#86efac">Token Savings Spotlight · '+esc(scope)+'</div>'+
     '<div class="savings-top">'+
     savingsMetric('Est. net tokens saved', fmtNum(net), fmtNum(gross)+' gross − '+fmtNum(overhead)+' context tokens')+
-    savingsMetric('Est. input savings', input == null ? null : input.toFixed(1)+'%',
-      input == null ? missing : fmtNum(net)+' of '+fmtNum(sum.inputBaselineTokensEst)+' estimated uncached tokens')+
+    savingsMetric('Est. input savings'+(partial ? ' · '+coverage : ''), input == null ? null : input.toFixed(1)+'%',
+      input == null ? missing : fmtNum(partial ? sum.coveredNetTokensSavedEst : net)+' of '+
+      fmtNum(partial ? sum.coveredBaselineTokensEst : sum.inputBaselineTokensEst)+' estimated uncached tokens')+
     savingsMetric('Intercepted output reduction', reduction == null ? null : reduction.toFixed(1)+'%',
       reduction == null ? 'No raw output sizes recorded' : fmtNum(sum.interceptedSavedEst)+' of '+fmtNum(sum.interceptedRawTokensEst)+' raw tokens')+
     '</div>';
@@ -380,9 +399,10 @@ function renderPanel() {
   if (state.tab === 'live') {
     const tel = state.telemetry || { sessions: [], lifetime: {}, summary: {}, savingsBreakdown: [], timeline: [], opStats: [], recentEvents: [] };
     const sum = tel.summary || {};
-    const memoryActivity = (sum.memoriesSaved||0) + (sum.memoriesRecalled||0) + (sum.searches||0) + (sum.hintsInjected||0);
+    const automaticHints = (sum.memoryHints||0) + (sum.hintsInjected||0);
+    const memoryActivity = (sum.memoriesSaved||0) + (sum.memoriesRecalled||0) + (sum.searches||0) + automaticHints;
     const memoryDetail = memoryActivity
-      ? (sum.memoriesSaved||0)+' saved · '+(sum.memoriesRecalled||0)+' recalled · '+(sum.searches||0)+' code · '+(sum.hintsInjected||0)+(sum.hintsInjected===1 ? ' auto hint' : ' auto hints')
+      ? (sum.memoriesSaved||0)+' saved · '+(sum.memoriesRecalled||0)+' recalled · '+(sum.searches||0)+' code · '+automaticHints+(automaticHints===1 ? ' auto hint' : ' auto hints')
       : 'No memory or search activity recorded';
     const sessions = tel.sessions || [];
     const repos = ov.repos || [];
@@ -390,44 +410,50 @@ function renderPanel() {
     const maxOp = Math.max(1, ...(tel.opStats || []).map(o => o.count || 0));
     const filteredEvents = (tel.recentEvents || []).filter(ev => {
       if (state.evFilter === 'guards') return ev.event.startsWith('read_guard') || ev.event.startsWith('bash_read_guard') || ev.event === 'rtk_rewrite' || ev.event === 'rtk_compress';
-      if (state.evFilter === 'search') return ev.event === 'search_code' || ev.event === 'code_hints' || ev.event === 'get_symbol';
+      if (state.evFilter === 'search') return ev.event === 'search_code' || ev.event === 'auto_search_code' || ev.event === 'code_hints' || ev.event === 'get_symbol';
       if (state.evFilter === 'memory') return ev.event.includes('memory') || ev.event === 'session_start' || ev.event === 'get_repo_context';
       if (state.evFilter === 'index') return ev.event.startsWith('index_');
       return true;
     });
     const selEv = state.selectedEvent || filteredEvents[0] || null;
-    const scope = state.selectedSession ? 'Selected session' : 'All sessions';
+    const platform = state.selectedPlatform || '';
+    const choices = sessions.filter(s => s.platform === platform && s.netTokensSavedEst !== 0);
+    const breakdown = (tel.savingsBreakdown || []).filter(item => item.tokens > 0);
+    const scope = platform ? platform + (state.selectedSession ? ' · selected session' : ' · platform total') : 'All platforms';
 
     el.innerHTML =
       '<div class="sess-bar">' +
-      '<button class="sess-pill'+(state.selectedSession===''?' active':'')+'" onclick="selectSession(\\'\\')">All Sessions ('+sessions.length+')</button>' +
-      sessions.slice(0, 8).map(s =>
-        '<button class="sess-pill'+(state.selectedSession===s.key?' active':'')+'" onclick="selectSession('+esc(JSON.stringify(s.key))+')">' +
-        '<span class="dot '+(s.active?'ok':'warn')+'"></span>' +
-        '<span class="pbadge '+esc(s.platform)+'">'+esc(s.platform)+'</span>' +
-        '<span class="mono">'+esc(String(s.sessionId).slice(0,12))+'</span>' +
-        '<span class="muted">· '+fmtNum(s.netTokensSavedEst)+' net</span></button>'
+      '<button class="sess-pill'+(!platform?' active':'')+'" onclick="selectPlatform()">All platforms</button>' +
+      (tel.platforms || []).map(p =>
+        '<button class="sess-pill'+(platform===p.platform?' active':'')+'" onclick="selectPlatform('+esc(JSON.stringify(p.platform))+')">' +
+        '<span class="pbadge '+esc(p.platform)+'">'+esc(p.platform)+'</span>' +
+        (p.netTokensSavedEst ? '<span>'+fmtNum(p.netTokensSavedEst)+' net</span>' : '')+'</button>'
       ).join('') +
       '<button class="btn" style="margin-left:auto" onclick="resetTelemetry()">Reset Stats</button>' +
       '</div>' +
+      (choices.length ? '<label class="session-picker"><span>Session</span><select onchange="selectSession(this.value)">'+
+        '<option value="">Platform total</option>'+
+        choices.map(s => '<option value="'+esc(s.key)+'"'+(s.key===state.selectedSession?' selected':'')+'>'+
+          esc(new Date(s.lastEventAt).toLocaleString())+' · '+esc(s.sessionId.slice(0,12))+' · '+fmtNum(s.netTokensSavedEst)+' net</option>').join('')+
+        '</select></label>' : '') +
 
       '<div class="savings-hero">' +
       renderSavings(sum, scope) +
       '<div class="savings-sub"><span>Share of gross savings by category</span>'+
       '<span>Reads Blocked · '+((sum.readBlocksLarge||0)+(sum.readBlocksDup||0))+'</span>'+
       '<span>Est. gross value at $3/M · $'+Number(sum.estCostSavedUsd?.standard||0).toFixed(3)+'</span></div>' +
-      renderStackedBar(tel.savingsBreakdown || [], sum.tokensSavedEst || 0) +
+      renderStackedBar(breakdown, sum.tokensSavedEst || 0) +
       '</div>' +
 
       '<div class="kpis">' +
-      '<div class="kpi"><div class="lbl">Uncached Input Tokens</div><div class="val">'+(sum.inputTokens > 0 && !sum.missingUsageSessions ? fmtNum(sum.inputTokens) : 'Unavailable')+'</div><div class="hint">'+(sum.inputTokens > 0 && !sum.missingUsageSessions ? fmtNum(sum.cachedTokens)+' cached tokens excluded' : 'Requires host usage for every session')+'</div></div>' +
+      '<div class="kpi"><div class="lbl">Uncached Input Tokens</div><div class="val">'+(sum.inputTokens > 0 ? fmtNum(sum.inputTokens) : 'Unavailable')+'</div><div class="hint">'+(sum.inputTokens > 0 ? (sum.missingUsageSessions ? 'Host input missing for '+sum.missingUsageSessions+(sum.missingUsageSessions===1?' session':' sessions') : fmtNum(sum.cachedTokens)+' cached tokens excluded') : 'No host usage recorded')+'</div></div>' +
       '<div class="kpi"><div class="lbl">Guards &amp; Compressions</div><div class="val" style="color:#93c5fd">'+((sum.readBlocksDup||0)+(sum.readBlocksLarge||0)+(sum.rtkRewrites||0))+'</div><div class="hint">'+(sum.readBlocksLarge||0)+' large · '+(sum.readBlocksDup||0)+' dup · '+(sum.rtkRewrites||0)+' rtk</div></div>' +
-      '<div class="kpi"><div class="lbl">Memories &amp; Searches</div><div class="val" style="color:#d8b4fe">'+memoryActivity+'</div><div class="hint">'+memoryDetail+'</div></div>' +
+      '<div class="kpi"><div class="lbl">Memories &amp; Searches</div><div class="val" style="color:#d8b4fe">'+memoryActivity+'</div><div class="hint">'+memoryDetail+'</div><div class="hint">Auto lookups · '+(sum.autoMemorySearches||0)+' memory · '+(sum.autoCodeSearches||0)+' code</div></div>' +
       '<div class="kpi"><div class="lbl">Avg Qdrant Latency</div><div class="val">'+(sum.avgLatencyMs||0)+' ms</div><div class="hint">'+(sum.totalEvents||0)+' events · '+(sum.filesIndexed||0)+' indexes</div></div>' +
       '</div>' +
 
       '<div class="grid2">' +
-      '<div class="card"><div class="card-title"><span>Gross Savings Breakdown</span><span class="muted mono">'+fmtNum(sum.tokensSavedEst)+' tok</span></div>' + renderDonutSvg(tel.savingsBreakdown || []) + '</div>' +
+      '<div class="card"><div class="card-title"><span>Gross Savings Breakdown</span><span class="muted mono">'+fmtNum(sum.tokensSavedEst)+' tok</span></div>' + renderDonutSvg(breakdown) + '</div>' +
       '<div class="card"><div class="card-title"><span>Session Activity &amp; Savings Timeline</span><span class="muted">12 buckets</span></div>' + renderTimelineSvg(tel.timeline || []) + '</div>' +
       '</div>' +
 
@@ -468,6 +494,7 @@ function renderPanel() {
   if (state.tab === 'config') {
     const c = ov.config || {};
     const hk = c.hooks || {};
+    const oc = c.opencodeRetrieval || {};
     el.innerHTML =
       '<div class="card"><div class="card-title"><span>Qdrant Connection</span><span class="mono muted">' + esc(ov.configPath || '') + '</span></div>' +
       '<div class="grid">' +
@@ -500,6 +527,13 @@ function renderPanel() {
       chkBox('h-rtk', 'RTK / Embedded Output Compression', hk.rtkRewrite) +
       chkBox('h-pe', 'Post-Edit Auto Index', hk.postEditIndex) +
       chkBox('h-ho', 'Long-Session Handoff Nudge', hk.handoffNudge) +
+      '</div></div><div class="card"><div class="card-title">OpenCode automatic retrieval</div><div class="row">' +
+      chkBox('oc-memory', 'Search memories on prompts (requires Session Brief)', oc.memories !== false) +
+      chkBox('oc-search', 'Suggest symbols on searches (requires Code Hints)', oc.searches !== false) +
+      '</div><p class="muted">The embedding provider receives prompt excerpts and recognized search terms for allowlisted projects.</p><div class="grid">' +
+      [['briefChars','Brief characters',400], ['memoryChars','Memory characters',400],
+       ['hintChars','Hint characters',320], ['timeoutMs','Timeout (ms)',1500]].map(([key,label,fallback]) =>
+        '<label class="fld">'+label+'<input id="oc-'+key+'" type="number" min="50" max="'+(key==='timeoutMs'?5000:2000)+'" value="'+esc(oc[key]??fallback)+'" /></label>').join('') +
       '</div><div class="row" style="margin-top:14px;justify-content:flex-end">' +
       '<button class="btn primary" onclick="saveConfig()">Save Configuration</button>' +
       '</div></div>';
@@ -573,6 +607,11 @@ function chkBox(id, label, val) {
   return '<label class="chk"><input type="checkbox" id="' + id + '"' + (val ? ' checked' : '') + ' /> ' + esc(label) + '</label>';
 }
 
+function selectPlatform(platform = '') {
+  state.selectedPlatform = platform;
+  selectSession('');
+}
+
 function selectSession(key) {
   state.selectedSession = key;
   state.selectedEvent = null;
@@ -589,6 +628,8 @@ async function resetTelemetry() {
   try {
     await api('/telemetry/clear', { method: 'POST', body: {} });
     state.selectedEvent = null;
+    state.selectedSession = '';
+    state.selectedPlatform = '';
     flash('Telemetry stats cleared.');
     await refreshAll();
   } catch (e) { flash(e.message, true); }
@@ -620,6 +661,12 @@ async function saveConfig() {
         openaiBaseUrl: document.getElementById('c-aurl').value,
         openaiModel: document.getElementById('c-amod').value,
         openaiApiKey: document.getElementById('c-akey').value,
+        opencodeRetrieval: {
+          memories: document.getElementById('oc-memory').checked,
+          searches: document.getElementById('oc-search').checked,
+          ...Object.fromEntries(['briefChars','memoryChars','hintChars','timeoutMs'].map(key =>
+            [key, Number(document.getElementById('oc-'+key).value)])),
+        },
         hooks: {
           sessionBrief: document.getElementById('h-ss').checked,
           codeHints: document.getElementById('h-ch').checked,

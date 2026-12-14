@@ -69,7 +69,7 @@ Open a new chat in the same repository and ask the assistant to use `search_memo
 
 ![Live Session dashboard showing 10,000 net tokens saved, 20% estimated input savings and 74.2% intercepted output reduction with sample sessions](assets/live-dashboard.png)
 
-Select a session to see its estimates, or choose **All Sessions** for the retained telemetry. The example above uses sample data.
+Choose **All platforms** for the combined report or select a platform for its totals. Use the **Session** dropdown to drill down. Zero-net sessions stay in the totals and event history but are hidden from the picker. The example above uses sample data.
 
 | Metric | How to read it |
 | --- | --- |
@@ -79,7 +79,7 @@ Select a session to see its estimates, or choose **All Sessions** for the retain
 | **Gross savings breakdown** | Each category's share of gross savings. A category showing 100% contributed all the recorded savings. |
 | **Memories & Searches** | Counts saved memories, recall events, code searches and automatic hint injections. Connecting the MCP server alone adds no activity. |
 
-**Unavailable** means the required measurements are missing or the baseline is invalid. The input percentage requires host usage for every selected session. An assistant can report compressed output sizes without reporting total input. Hints and command rewrites alone cannot establish raw output size. Estimates use approximate token counts and heuristic savings for some events. Billing depends on your actual model, caching and provider.
+**Unavailable** means the required measurements are missing or the baseline is invalid. When only some sessions have host usage, the percentage includes only those sessions and displays its coverage. Net savings still include all sessions in scope. An assistant can report compressed output sizes without reporting total input. Hints and command rewrites alone cannot establish raw output size. Estimates use approximate token counts and heuristic savings for some events. Billing depends on your actual model, caching and provider.
 
 ## Troubleshooting and upgrades
 
@@ -94,7 +94,7 @@ Qdrant receives code vectors, snippets and saved memory content. The selected em
 
 Settings and allowlist rules live in `~/.config/qdrant-team-memory/`. Local telemetry in `~/.cache/qdrant-team-memory/telemetry.jsonl` can include file paths, queries and memory excerpts. Review logs before sharing them. Telemetry periodically trims the log to 1,500 events once it exceeds 2,000.
 
-When OpenCode usage events are missing, the dashboard can read session token counters from the local OpenCode database in read-only mode. Set `QDRANT_TM_DISABLE_HOST_DB=1` in the dashboard process environment to disable this lookup.
+When usage events are missing, the dashboard reads local counters from matching Codex rollout logs, Antigravity transcripts or the OpenCode database. It subtracts Codex cache reads from cumulative input and sums Antigravity uncached input once per step. It retains only usage numbers from the logs. Host counters can cover a longer period than retained plugin events. Set `QDRANT_TM_DISABLE_HOST_DB=1` in the dashboard process environment to disable all three lookups.
 
 ## Development
 

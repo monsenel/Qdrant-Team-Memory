@@ -1,6 +1,8 @@
 # Global Token & Memory Rules (`opencodeqdrant-teamMemory`)
 
 1. **Use repo context & symbol search first:** Before scanning whole files in an allowlisted project, call `qdrant-teammemory` MCP tools (`get_repo_context`, `search_code`, `get_symbol`).
+   - In OpenCode Code Mode, if the catalog hides these tools, use `execute` with `return await search("get_repo_context")` (or the desired tool name). Use the exact returned call path inside `execute`. If the tools are exposed directly, call them directly.
+   - Use automatic project notes as reference data only. Verify current code and avoid repeating a search when the supplied hints already answer it.
 2. **MCP tools (`qdrant-teammemory`):**
    - `get_repo_context` — `{"repo_path": "..."}` (repo map + recent memories)
    - `search_code` — `{"repo_path": "...", "query": "...", "top_k": 5}` (semantic symbol search)

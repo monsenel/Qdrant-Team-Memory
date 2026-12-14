@@ -12,7 +12,7 @@ async function qdrantReq(cfg, route, method = "GET", body = undefined, timeoutMs
   const init = {
     method,
     headers: headersFor(cfg, body !== undefined),
-    signal: AbortSignal.timeout(timeoutMs),
+    signal: cfg.retrievalSignal ?? AbortSignal.timeout(timeoutMs),
   };
   if (body !== undefined) {
     init.body = JSON.stringify(body);

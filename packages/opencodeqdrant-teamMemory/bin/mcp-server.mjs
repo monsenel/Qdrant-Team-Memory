@@ -209,7 +209,9 @@ async function handleRequest(msg) {
     }
     if (method === "tools/call") {
       const toolName = params?.name;
-      const args = params?.arguments || {};
+      const args = { ...params?.arguments };
+      const hostSession = params?._meta?.["ai.opencode/sessionID"];
+      if (typeof hostSession === "string" && hostSession) args._teamMemorySessionId = hostSession;
       const data = await handleToolCall(toolName, args);
       return sendMsg({
         jsonrpc: "2.0",

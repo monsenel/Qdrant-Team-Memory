@@ -11,11 +11,10 @@ import { buildFileSkeleton } from "../core/chunker.js";
 import { compressCommandOutput, bashReadGuardPaths } from "../core/compressor.js";
 import { expandUser, isPathAllowed, loadConfig } from "../core/config.js";
 import {
-  buildCompactBrief,
-  buildDeduplicatedHints,
   computeRepoId,
   resolveRepoRoot,
 } from "../core/store.js";
+import { explorationQuery, retrievalState, retrieveContext } from "../core/retrieval.js";
 import { recordEvent } from "../core/telemetry.js";
 
 const PLUGIN_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -43,8 +42,7 @@ function getSessionState(sessionKey) {
       step: 0,
       reads: new Map(),
       largeWarned: new Set(),
-      briefSent: false,
-      recentHintTurns: [],
+      retrieval: retrievalState(),
       seenUsageIds: new Set(),
       totalSteps: 0,
       lastNudgeStep: 0,
@@ -117,7 +115,7 @@ function spawnBgIndex(mode, repoPath, filePath, sessionId) {
 }
 
 function maybeQueueInitialRepoIndex(sessionKey, directory, cfg) {
-  if (!cfg.hooks.postEditIndex || !directory) return;
+  if (!cfg.hooks.postEditIndex || !directory || !isPathAllowed(directory).allowed) return;
   const key = `${sessionKey}:${directory}`;
   if (indexedSessions.has(key)) return;
   indexedSessions.add(key);
@@ -140,11 +138,29 @@ function handleBeforeTool(toolName, args, directory, sessionKey) {
   maybeQueueInitialRepoIndex(sessionKey, directory, cfg);
 
   const st = getSessionState(sessionKey);
+  if (st.directory !== directory) {
+    st.directory = directory;
+    st.retrieval = retrievalState();
+  }
   st.totalSteps += 1;
 
   // The MCP process is shared by sessions. Carry the ID on this call only.
   if (/^qdrant[-_]teammemory_(get_repo_context|search_code|get_symbol|index_repo|search_memory|save_memory)$/.test(toolName)) {
     return { modifiedArgs: { ...args, _teamMemorySessionId: sessionKey } };
+  }
+
+  if (cfg.hooks.codeHints && cfg.opencodeRetrieval.searches && /^(grep|glob|shell|bash)$/i.test(toolName)) {
+    const query = explorationQuery(toolName, args, directory);
+    if (query) {
+      const { pending, recent } = st.retrieval;
+      const key = directory + "\n" + query;
+      // Prefetch alongside the original command. Never rewrite or block a search.
+      if (!pending.has(key) && Date.now() - (recent.get(key) || 0) > 60000) {
+        if (pending.size >= 16) pending.delete(pending.keys().next().value);
+        pending.set(key, retrieveContext(directory, query, st.retrieval, cfg,
+          { platform: "opencode", sessionId: sessionKey }, "tool").catch(() => []));
+      }
+    }
   }
 
   if (!cfg.hooks.readGuard) return null;
@@ -244,7 +260,7 @@ function handleBeforeTool(toolName, args, directory, sessionKey) {
               throw new Error(
                 `Large unbounded read (${lineCount} lines) of ${path.basename(
                   resolved
-                )}. Use offset+limit or qdrant-teammemory get_symbol (retry once if full file is required):\n${skel}`
+                )}. Use offset+limit or discover get_symbol via execute with search("get_symbol") (retry once if full file is required):\n${skel}`
               );
             }
           }
@@ -265,7 +281,35 @@ function handleBeforeTool(toolName, args, directory, sessionKey) {
   return null;
 }
 
-function handleAfterTool(toolName, args, outputObj, directory, sessionKey) {
+async function appendSearchHints(tool, args, result, directory, sessionKey) {
+  const query = explorationQuery(tool, args, directory);
+  if (!query) return;
+  const state = getSessionState(sessionKey).retrieval;
+  const key = directory + "\n" + query;
+  const pending = state.pending.get(key);
+  if (!pending) return;
+  state.pending.delete(key);
+  const blocks = await pending;
+  if (state !== getSessionState(sessionKey).retrieval || !result || result.isError || result.output?.exitCode > 1 || !isPathAllowed(directory).allowed) return;
+  state.recent.set(key, Date.now());
+  if (state.recent.size > 64) state.recent.delete(state.recent.keys().next().value);
+  for (const block of blocks) {
+    if (block.keys.some((k) => state.seen.has(k))) continue;
+    const note = "\n\n" + block.text;
+    if (Array.isArray(result.content)) {
+      result.content = [...result.content, { type: "text", text: note }];
+    } else if (typeof result.content === "string") {
+      result.content += note;
+    } else if (typeof result.output === "string") {
+      result.output += note;
+    } else if (typeof result.output?.output === "string") {
+      result.output = { ...result.output, output: result.output.output + note };
+    } else continue;
+    block.commit(note);
+  }
+}
+
+async function handleAfterTool(toolName, args, outputObj, directory, sessionKey) {
   try {
     const cfg = loadConfig();
 
@@ -338,6 +382,7 @@ function handleAfterTool(toolName, args, outputObj, directory, sessionKey) {
       }
     }
 
+    await appendSearchHints(toolName, args, outputObj, directory, sessionKey);
     if (!cfg.hooks.postEditIndex) return;
     if (!/^(edit|write|patch|apply_patch|multiedit)$/i.test(toolName)) return;
 
@@ -384,44 +429,24 @@ function extractUserPromptText(parts) {
 async function buildPromptReminders(sessionKey, directory, promptText) {
   const cfg = loadConfig();
   const st = getSessionState(sessionKey);
+  if (st.directory !== directory) {
+    st.directory = directory;
+    st.retrieval = retrievalState();
+  }
   st.totalSteps += 1;
 
   const meta = { platform: "opencode", sessionId: sessionKey };
   const reminders = [];
 
-  if (directory && fs.existsSync(directory)) {
-    if (cfg.hooks.sessionBrief && !st.briefSent) {
-      try {
-        const brief = await Promise.race([
-          buildCompactBrief(directory, cfg, meta),
-          new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), 3000).unref()),
-        ]);
-        if (brief?.text) {
-          st.briefSent = true;
-          reminders.push(brief.text);
-        }
-      } catch {
-        // fail open
-      }
-    }
-
-    if (cfg.hooks.codeHints && promptText) {
-      try {
-        const hints = await Promise.race([
-          buildDeduplicatedHints(directory, promptText, st.recentHintTurns.flat(), cfg, meta),
-          new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), 2500).unref()),
-        ]);
-        if (hints?.text) {
-          st.recentHintTurns.push(hints.emittedKeys || []);
-          if (st.recentHintTurns.length > 5) {
-            st.recentHintTurns = st.recentHintTurns.slice(-5);
-          }
-          reminders.push(hints.text);
-        }
-      } catch {
-        // fail open
-      }
-    }
+  if (!directory || !fs.existsSync(directory) || !isPathAllowed(directory).allowed) return [];
+  maybeQueueInitialRepoIndex(sessionKey, directory, cfg);
+  const state = st.retrieval;
+  const blocks = await retrieveContext(directory, promptText, state, cfg, meta);
+  if (state !== st.retrieval) return [];
+  for (const block of blocks) {
+    const wrapped = `<system-reminder>\n${block.text}\n</system-reminder>`;
+    reminders.push(wrapped);
+    block.commit(wrapped);
   }
 
   const threshold = Number(cfg.handoffNudgeSteps || 120);
@@ -440,7 +465,7 @@ async function buildPromptReminders(sessionKey, directory, promptText) {
       ok: true,
     });
     reminders.push(
-      `[team-memory] Long session (${st.totalSteps} steps). Save a concise handoff via save_memory(kind="handoff") and start a fresh session to avoid quadratic context cost.`
+      `<system-reminder>\n[team-memory] Long session (${st.totalSteps} steps). Save a concise handoff via save_memory(kind="handoff") and start a fresh session to avoid quadratic context cost.\n</system-reminder>`
     );
   }
 
@@ -450,12 +475,13 @@ async function buildPromptReminders(sessionKey, directory, promptText) {
 async function handleChatMessage(sessionKey, directory, output) {
   try {
     if (!output || !Array.isArray(output.parts)) return;
+    if (output.parts.some((p) => p.synthetic && p.text?.includes("[team-memory"))) return;
     const promptText = extractUserPromptText(output.parts);
     const reminders = await buildPromptReminders(sessionKey, directory, promptText);
     for (const r of reminders) {
       output.parts.push({
         type: "text",
-        text: `<system-reminder>\n${r}\n</system-reminder>`,
+        text: r,
         synthetic: true,
       });
     }
@@ -470,7 +496,7 @@ async function handleSessionPrompt(sessionKey, directory, event) {
     if (event.prompt.text.includes("<system-reminder>\n[team-memory")) return;
     const reminders = await buildPromptReminders(sessionKey, directory, event.prompt.text);
     if (!reminders.length) return;
-    const block = reminders.map((r) => `<system-reminder>\n${r}\n</system-reminder>`).join("\n");
+    const block = reminders.join("\n");
     event.prompt.text = event.prompt.text ? `${event.prompt.text}\n\n${block}` : block;
   } catch {
     // fail open
@@ -495,7 +521,7 @@ export default {
         }
       },
       "tool.execute.after": async (input, output) => {
-        handleAfterTool(
+        await handleAfterTool(
           String(input?.tool || ""),
           output?.args || input?.args || {},
           output,
@@ -517,7 +543,7 @@ export default {
             const st = getSessionState(sid);
             st.reads.clear();
             st.largeWarned.clear();
-            st.recentHintTurns = [];
+            st.retrieval = retrievalState();
             return;
           }
           if (event?.type !== "message.updated") return;
@@ -568,9 +594,14 @@ export default {
         }
       });
 
-      await ctx.tool.hook("execute.after", (event) => {
-        if (event?.status && event.status !== "completed") return;
-        handleAfterTool(
+      await ctx.tool.hook("execute.after", async (event) => {
+        if (event?.status && event.status !== "completed") {
+          const directory = getDir();
+          const query = explorationQuery(String(event.tool || ""), event.input || {}, directory);
+          if (query) getSessionState(String(event.sessionID || directory)).retrieval.pending.delete(directory + "\n" + query);
+          return;
+        }
+        await handleAfterTool(
           String(event?.tool || ""),
           event?.input || {},
           event?.result ?? event,
