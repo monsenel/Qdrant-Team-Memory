@@ -38,7 +38,8 @@ function detectCommandFamily(command) {
 
   // Check segments separated by &&, ||, ;, |
   const segs = cmd.split(/(?:&&|\|\||[;|])+/).map((s) => s.trim()).filter(Boolean);
-  for (const seg of segs) {
+  for (const rawSeg of segs) {
+    const seg = rawSeg.replace(/^(?:[a-z_][a-z0-9_]*=\S+\s+)+/i, "");
     if (/\bgit\s+status\b/.test(seg)) return "git-status";
     if (/\bgit\s+(diff|show)\b/.test(seg)) return "git-diff";
     if (/\bgit\s+log\b/.test(seg)) return "git-log";
@@ -57,6 +58,7 @@ function detectCommandFamily(command) {
       return "build";
     }
     if (/^(rg|grep|ag|find|fd|ls|tree)\b/.test(seg)) return "search";
+    if (/^wc\b/.test(seg)) return "wc";
   }
   return "generic";
 }
@@ -214,6 +216,62 @@ function dedupConsecutiveLines(text) {
 
 function compactSearchOrListing(text) {
   const lines = text.split("\n");
+  const nonEmpty = lines.filter((l) => l.trim().length > 0);
+  const grepRe = /^([^:\s][^:]*):(\d+):(.*)$/;
+  const parsedMatches = nonEmpty.map((l) => l.match(grepRe));
+  const grepHitCount = parsedMatches.filter(Boolean).length;
+
+  if (nonEmpty.length >= 4 && grepHitCount / nonEmpty.length >= 0.4) {
+    const MAX_MATCHES = 120;
+    const grouped = new Map();
+    const otherLines = [];
+    for (let i = 0; i < nonEmpty.length; i++) {
+      const m = parsedMatches[i];
+      if (!m) {
+        otherLines.push(nonEmpty[i]);
+        continue;
+      }
+      const file = m[1];
+      const lineNo = m[2];
+      let content = m[3].trim();
+      if (content.length > 160) content = `${content.slice(0, 157)}...`;
+      if (!grouped.has(file)) grouped.set(file, []);
+      grouped.get(file).push({ lineNo, content });
+    }
+
+    const out = [];
+    let emitted = 0;
+    let omittedMatches = 0;
+    const omittedFiles = new Set();
+
+    for (const [file, items] of grouped.entries()) {
+      if (emitted >= MAX_MATCHES) {
+        omittedMatches += items.length;
+        omittedFiles.add(file);
+        continue;
+      }
+      out.push(`${file}:`);
+      for (const item of items) {
+        if (emitted >= MAX_MATCHES) {
+          omittedMatches += 1;
+          omittedFiles.add(file);
+          continue;
+        }
+        out.push(`  L${item.lineNo}: ${item.content}`);
+        emitted += 1;
+      }
+    }
+    if (omittedMatches > 0) {
+      out.push(
+        `... [tm-compress: omitted ${omittedMatches} additional matches across ${omittedFiles.size} files; pass RTK_BYPASS=1 for full output] ...`
+      );
+    }
+    for (const extra of otherLines.slice(0, 10)) {
+      out.push(extra);
+    }
+    return out.join("\n");
+  }
+
   if (lines.length <= 80) return text;
   const head = lines.slice(0, 60);
   const tail = lines.slice(-10);
@@ -223,6 +281,43 @@ function compactSearchOrListing(text) {
     `... [tm-compress: omitted ${omitted} matching/listing lines; pass RTK_BYPASS=1 for full output] ...`,
     ...tail,
   ].join("\n");
+}
+
+function compactWcOutput(text, command) {
+  // Only summarize a single, unambiguous count column.
+  const [, flag, ...files] = command.trim().split(/\s+/);
+  if (!/^wc\s/.test(command.trim()) || !/^(-[lcwm]|--(?:lines|bytes|words|chars))$/.test(flag)
+      || /[;&|]/.test(command) || files.some((f) => f.startsWith("-"))) return text;
+  const unit = { "-l": "lines", "-c": "bytes", "-w": "words", "-m": "chars" }[flag] || flag.slice(2);
+  const diagnostics = [];
+  const lines = text.split("\n").filter((l) => l.trim().length > 0);
+  const entries = [];
+  let totalLine = "";
+  for (const line of lines) {
+    const m = line.match(/^\s*(\d+)\s+(.+)$/);
+    if (!m) {
+      diagnostics.push(line);
+      continue;
+    }
+    const count = Number(m[1]);
+    const name = m[2].trim();
+    if (name === "total") {
+      totalLine = line;
+    } else {
+      entries.push({ count, name, raw: line });
+    }
+  }
+  if (entries.length <= 30) return text;
+  const sorted = [...entries].sort((a, b) => b.count - a.count);
+  const top = sorted.slice(0, 25);
+  const rest = sorted.slice(25);
+  const omittedSum = rest.reduce((acc, e) => acc + e.count, 0);
+  const out = [...diagnostics, ...top.map((e) => e.raw)];
+  out.push(
+    `... [tm-compress: omitted ${rest.length} smaller files (${omittedSum} ${unit}); pass RTK_BYPASS=1 for full wc output] ...`
+  );
+  if (totalLine) out.push(totalLine);
+  return out.join("\n");
 }
 
 function compactBuildOutput(text) {
@@ -290,6 +385,18 @@ export function compressCommandOutput(command, rawText, options = {}) {
     };
   }
 
+  const readTarget = extractBashReadTarget(cmdStr);
+  if (readTarget && readTarget.bounded) {
+    return {
+      text: raw,
+      compressed: false,
+      rawChars,
+      outChars: rawChars,
+      tokensSavedEst: 0,
+      mode: "bypass-bounded-read",
+    };
+  }
+
   const family = detectCommandFamily(cmdStr);
   let out = stripAnsiAndCarriage(raw);
 
@@ -303,6 +410,8 @@ export function compressCommandOutput(command, rawText, options = {}) {
     out = compactBuildOutput(out);
   } else if (family === "search") {
     out = compactSearchOrListing(out);
+  } else if (family === "wc") {
+    out = compactWcOutput(out, cmdStr);
   } else {
     const passHits = out.split("\n").filter((l) => /^(✓|✔|PASS\b|ok\s+\d+|\s*✓\s|\s*✔\s)/.test(l.trim())).length;
     out = passHits >= 10 ? compactTestOutput(out) : dedupConsecutiveLines(out);
@@ -334,8 +443,8 @@ export function compressCommandOutput(command, rawText, options = {}) {
   };
 }
 
-const SHELL_UNSAFE_READ_RE = /[|><`$;\n*?]/;
 const MAX_BOUNDED_LINES = 160;
+const MAX_CHAINED_BOUNDED_LINES = 320;
 
 function unquoteToken(tok) {
   const s = String(tok || "").trim();
@@ -377,29 +486,56 @@ function splitSimpleArgs(str) {
   return out;
 }
 
-export function extractBashReadTarget(command, cwd = process.cwd()) {
-  const raw = String(command || "").trim();
-  if (!raw || raw.includes("RTK_BYPASS=1")) return null;
-  if (SHELL_UNSAFE_READ_RE.test(raw) || raw.includes("<<") || raw.includes("||")) return null;
-
-  let effectiveCwd = cwd || process.cwd();
-  let rest = raw;
-
-  // Strip optional leading `cd <dir> &&`
-  const cdMatch = rest.match(/^cd\s+([^\s&]+|"[^"]+"|'[^']+')\s*&&\s*(.+)$/);
-  if (cdMatch) {
-    const cdDir = expandUser(unquoteToken(cdMatch[1]));
-    effectiveCwd = path.isAbsolute(cdDir) ? cdDir : path.resolve(effectiveCwd, cdDir);
-    rest = cdMatch[2].trim();
+function stripBenignReadRedirectsAndCheckUnsafe(raw) {
+  if (!raw || raw.includes("<<") || raw.includes("||") || raw.includes("\n") || raw.includes("`") || raw.includes("$(")) {
+    return null;
   }
+  let out = "";
+  let quote = "";
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (quote === "'") {
+      out += ch;
+      if (ch === "'") quote = "";
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "$") return null;
+      out += ch;
+      if (ch === "\\" && i + 1 < raw.length) {
+        out += raw[++i];
+      } else if (ch === '"') {
+        quote = "";
+      }
+      continue;
+    }
+    if (ch === "\\" && i + 1 < raw.length) {
+      out += ch + raw[++i];
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      out += ch;
+      continue;
+    }
+    const m = ch === "2" && (i === 0 || /[\s;&]/.test(raw[i - 1]))
+      && raw.slice(i).match(/^2>\s*\/dev\/null(?=\s|$|&|;)/);
+    if (m) {
+      i += m[0].length - 1;
+      continue;
+    }
+    if (ch === "|" || ch === ">" || ch === "<" || ch === "$" || ch === "*" || ch === "?") {
+      return null;
+    }
+    out += ch;
+  }
+  return quote ? null : out;
+}
 
-  // Bail out on any remaining chained commands
-  if (rest.includes("&&")) return null;
-
-  const tokens = splitSimpleArgs(rest);
+function parseSingleReadSegment(seg, effectiveCwd) {
+  const tokens = splitSimpleArgs(seg);
   if (!tokens || tokens.length < 2) return null;
 
-  // Strip leading VAR=val env assignments
   let idx = 0;
   while (idx < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx])) {
     idx++;
@@ -412,6 +548,7 @@ export function extractBashReadTarget(command, cwd = process.cwd()) {
 
   let fileArg = null;
   let bounded = false;
+  let span = Infinity;
 
   if (bin === "cat" || bin === "nl") {
     const nonFlags = args.filter((a) => !a.startsWith("-"));
@@ -419,7 +556,7 @@ export function extractBashReadTarget(command, cwd = process.cwd()) {
     fileArg = nonFlags[0];
     bounded = false;
   } else if (bin === "head" || bin === "tail") {
-    let lines = 10; // POSIX default for head/tail without -n
+    let lines = 10;
     const nonFlags = [];
     for (let i = 0; i < args.length; i++) {
       const a = args[i];
@@ -440,6 +577,7 @@ export function extractBashReadTarget(command, cwd = process.cwd()) {
     }
     if (nonFlags.length !== 1) return null;
     fileArg = nonFlags[0];
+    span = lines;
     bounded = lines <= MAX_BOUNDED_LINES;
   } else if (bin === "sed") {
     if (args.some((a) => a === "-i" || a.startsWith("-i"))) return null;
@@ -468,11 +606,13 @@ export function extractBashReadTarget(command, cwd = process.cwd()) {
     const rangeMatch = script.match(/^(\d+)\s*,\s*(\d+)p$/);
     const singleMatch = script.match(/^(\d+)p$/);
     if (rangeMatch) {
-      const span = Number(rangeMatch[2]) - Number(rangeMatch[1]) + 1;
+      span = Number(rangeMatch[2]) - Number(rangeMatch[1]) + 1;
       bounded = span > 0 && span <= MAX_BOUNDED_LINES;
     } else if (singleMatch) {
+      span = 1;
       bounded = true;
     } else {
+      span = Infinity;
       bounded = false;
     }
   }
@@ -480,7 +620,60 @@ export function extractBashReadTarget(command, cwd = process.cwd()) {
   if (!fileArg || fileArg === "-") return null;
   const expanded = expandUser(fileArg);
   const filePath = path.isAbsolute(expanded) ? path.resolve(expanded) : path.resolve(effectiveCwd, expanded);
-  return { filePath, bounded, kind: bin };
+  return { filePath, bounded, kind: bin, span };
+}
+
+export function extractBashReadTargets(command, cwd = process.cwd()) {
+  const raw = String(command || "").trim();
+  if (!raw || raw.includes("RTK_BYPASS=1")) return [];
+  const cleaned = stripBenignReadRedirectsAndCheckUnsafe(raw);
+  if (!cleaned) return [];
+
+  const segs = splitTopLevel(cleaned, ["&&", ";"]);
+  if (!segs || !segs.length) return [];
+
+  let effectiveCwd = cwd || process.cwd();
+  const targets = [];
+
+  for (const seg of segs) {
+    const cdMatch = seg.match(/^cd\s+([^\s&;]+|"[^"]+"|'[^']+')$/);
+    if (cdMatch) {
+      const cdDir = expandUser(unquoteToken(cdMatch[1]));
+      effectiveCwd = path.isAbsolute(cdDir) ? cdDir : path.resolve(effectiveCwd, cdDir);
+      continue;
+    }
+    const segTokens = splitSimpleArgs(seg);
+    if (segTokens && segTokens.length >= 1) {
+      const cmdBin = path.basename(segTokens[0]);
+      if (cmdBin === "echo" || cmdBin === "printf") continue;
+    }
+    const parsed = parseSingleReadSegment(seg, effectiveCwd);
+    if (!parsed) return [];
+    targets.push(parsed);
+  }
+
+  return targets;
+}
+
+function guardTargets(targets) {
+  const unbounded = targets.filter((t) => !t.bounded);
+  if (unbounded.length) return unbounded;
+  const span = targets.reduce((sum, t) => sum + t.span, 0);
+  return span > MAX_CHAINED_BOUNDED_LINES ? targets : [];
+}
+
+export function bashReadGuardPaths(command, cwd = process.cwd()) {
+  const targets = guardTargets(extractBashReadTargets(command, cwd));
+  return [...new Set(targets.map((t) => t.filePath))];
+}
+
+// Single-target compatibility API. Guards use bashReadGuardPaths for the full chain.
+export function extractBashReadTarget(command, cwd = process.cwd()) {
+  const targets = extractBashReadTargets(command, cwd);
+  if (!targets.length) return null;
+  const guarded = guardTargets(targets);
+  const { filePath, kind } = guarded[0] || targets[0];
+  return { filePath, bounded: !guarded.length, kind };
 }
 
 const SIMPLE_UNSAFE_TOKENS = ["|", "||", ";", ">", "<", "$(", "`", "\n"];
