@@ -508,48 +508,217 @@ describe("core/http-api.js", () => {
 });
 
 describe("Hooks, Telemetry, MCP & DSH Plugin", () => {
-  it("enforces allowlist in DSH Read Guard and uses session cwd in post-execute", () => {
+  it("enforces DSH read/bash guards with exec.arguments & {reason}, compresses bash output, indexes edits, and injects cache-safe pre-step context", async () => {
     const registeredGuards = [];
-    const registeredPost = [];
+    const registeredTools = [];
+    const handlers = new Map();
+    const systemPromptSections = [];
+
     const mockCtx = {
       tools: {
-        register() {},
+        register(def) {
+          registeredTools.push(def);
+        },
         guard(fn) {
           registeredGuards.push(fn);
         },
       },
-      inject() {},
+      inject(services, fn) {
+        if (services.includes("systemPrompt")) {
+          fn({
+            systemPrompt: {
+              getSectionOrder: () => 500,
+              section(sec) {
+                systemPromptSections.push(sec);
+              },
+            },
+          });
+        }
+      },
       on(ev, fn) {
-        if (ev === "tools/post-execute") registeredPost.push(fn);
+        handlers.set(ev, fn);
       },
     };
     applyDsh(mockCtx);
     assert.equal(registeredGuards.length, 1);
+    assert.ok(handlers.has("tools/post-execute"));
+    assert.ok(handlers.has("agent/pre-step"));
+    assert.equal(systemPromptSections.length, 1);
 
     const guard = registeredGuards[0];
+    const postExecute = handlers.get("tools/post-execute");
+    const preStep = handlers.get("agent/pre-step");
+
     const unallowedDir = path.join(TMP, "dsh-unallowed");
     const allowedDir = path.join(TMP, "dsh-allowed");
     fs.mkdirSync(unallowedDir, { recursive: true });
     fs.mkdirSync(allowedDir, { recursive: true });
     addPolicyRule(allowedDir, false);
 
-    const bigBody = Array.from({ length: 450 }, (_, i) => `function f${i}() { return ${i}; }`).join("\n");
+    const bigBody = Array.from({ length: 450 }, (_, i) => `export function fn${i}() { return ${i}; }`).join("\n");
     const fUnallowed = path.join(unallowedDir, "big.js");
     const fAllowed = path.join(allowedDir, "big.js");
     fs.writeFileSync(fUnallowed, bigBody, "utf8");
     fs.writeFileSync(fAllowed, bigBody, "utf8");
 
-    // Must NOT block files outside allowlist
-    const rUnallowed = guard({ name: "read", args: { file_path: fUnallowed }, sessionId: "s1" });
+    // 1. Must NOT block files outside allowlist (even using deep-frozen exec.arguments)
+    const rUnallowed = guard({
+      name: "read",
+      arguments: Object.freeze({ file_path: fUnallowed }),
+      agent: { session: { id: "dsh-s1", cwd: allowedDir } },
+    });
     assert.equal(rUnallowed, undefined);
 
-    // Must block oversized file inside allowlist on first attempt
-    const rAllowed = guard({ name: "read", args: { file_path: fAllowed }, sessionId: "s1", cwd: allowedDir });
-    assert.equal(typeof rAllowed, "string");
-    assert.match(rAllowed, />400/);
+    // 2. Must block oversized `read` inside allowlist and return { reason } (DSH ToolGuardDenial)
+    const rAllowed = guard({
+      name: "read",
+      arguments: Object.freeze({ file_path: fAllowed }),
+      agent: { session: { id: "dsh-s1", cwd: allowedDir } },
+    });
+    assert.equal(typeof rAllowed, "object");
+    assert.match(rAllowed.reason, />400/);
+    assert.match(rAllowed.reason, /fn0/);
+
+    // 3. Must block unbounded `bash` cat of >400-line allowed file, while allowing bounded `head -40` / `sed -n '1,40p'`
+    const bBounded1 = guard({
+      name: "bash",
+      arguments: Object.freeze({ command: "head -40 big.js" }),
+      agent: { session: { id: "dsh-s2", cwd: allowedDir } },
+    });
+    assert.equal(bBounded1, undefined);
+
+    const bBounded2 = guard({
+      name: "bash",
+      arguments: Object.freeze({ command: "sed -n '1,40p' big.js" }),
+      agent: { session: { id: "dsh-s2", cwd: allowedDir } },
+    });
+    assert.equal(bBounded2, undefined);
+
+    const bLarge = guard({
+      name: "bash",
+      arguments: Object.freeze({ command: "cat big.js" }),
+      agent: { session: { id: "dsh-s2", cwd: allowedDir } },
+    });
+    assert.equal(typeof bLarge, "object");
+    assert.match(bLarge.reason, />400/);
+
+    // 4. tools/post-execute compresses verbose bash output via { kind: "accept", content } and respects RTK_BYPASS=1
+    const verboseOut = Array.from({ length: 70 }, (_, i) => `✓ test_${i} passed`).join("\n") + "\nTests: 70 passed";
+    const postRes = await postExecute(
+      {
+        name: "bash",
+        arguments: Object.freeze({ command: "npx vitest run" }),
+        agent: { session: { id: "dsh-s2", cwd: allowedDir } },
+      },
+      { content: [{ type: "text", text: verboseOut }] },
+      async () => ({ kind: "accept", value: { raw: true } })
+    );
+    assert.equal(postRes.kind, "accept");
+    assert.equal(Object.hasOwn(postRes, "value"), false);
+    assert.ok(postRes.content[0].text.includes("passing test lines collapsed"));
+    assert.ok(postRes.content[0].text.length < verboseOut.length);
+
+    const bypassRes = await postExecute(
+      {
+        name: "bash",
+        arguments: Object.freeze({ command: "RTK_BYPASS=1 npx vitest run" }),
+        agent: { session: { id: "dsh-s2", cwd: allowedDir } },
+      },
+      { content: [{ type: "text", text: verboseOut }] },
+      async () => ({ kind: "accept" })
+    );
+    assert.equal(bypassRes.content, undefined);
+
+    // 5. tools/post-execute triggers postEditIndex using exec.arguments
+    await indexRepo(allowedDir, loadConfig());
+    fs.writeFileSync(path.join(allowedDir, "added.js"), "export function newlyAddedSymbol() { return 99; }\n");
+    await postExecute(
+      {
+        name: "write",
+        arguments: Object.freeze({ file_path: "added.js" }),
+        agent: { session: { id: "dsh-s2", cwd: allowedDir } },
+      },
+      { content: [{ type: "text", text: "ok" }] },
+      async () => ({ kind: "accept" })
+    );
+    // Give async background indexFile a moment to upsert
+    await new Promise((r) => setTimeout(r, 150));
+
+    // 6. agent/pre-step respects reject/empty step-1 invariants and injects compact brief + hints + handoffNudge
+    const rejRes = await preStep(
+      { agent: { session: { id: "dsh-s3", cwd: allowedDir } }, step: 1, messages: [] },
+      async () => ({ kind: "reject" })
+    );
+    assert.equal(rejRes.kind, "reject");
+
+    const emptyStep1 = await preStep(
+      { agent: { session: { id: "dsh-s3", cwd: allowedDir } }, step: 1, messages: [] },
+      async () => ({ kind: "enter", messages: [] })
+    );
+    assert.equal(emptyStep1.messages.length, 0);
+
+    const humanMsg = { role: "user", content: [{ type: "text", text: "Please inspect fn0 and newlyAddedSymbol in big.js" }] };
+    const pre1 = await preStep(
+      { agent: { session: { id: "dsh-s3", cwd: allowedDir } }, step: 1, messages: [humanMsg] },
+      async () => ({ kind: "enter", messages: [humanMsg] })
+    );
+    assert.equal(pre1.kind, "enter");
+    const reminders = pre1.messages.slice(1);
+    assert.ok(reminders.some((m) => m.source?.form === "brief" && m.content[0].text.includes("[team-memory] repo=")));
+    assert.ok(reminders.every((m) => m.role === "user" && m.source?.kind === "dshqdrant-teamMemory"));
+
+    // Verify handoff nudge fires at configured step threshold
+    const prevCfg = loadConfig();
+    saveConfig({ handoffNudgeSteps: 40 });
+    try {
+      let nudged = false;
+      for (let i = 1; i <= 40; i++) {
+        const res = await preStep(
+          { agent: { session: { id: "dsh-s4", cwd: allowedDir } }, step: i, messages: [{ role: "user", content: "ok" }] },
+          async () => ({ kind: "enter", messages: [{ role: "user", content: "ok" }] })
+        );
+        if (res.messages.some((m) => m.source?.form === "handoff-nudge")) nudged = true;
+      }
+      assert.equal(nudged, true);
+    } finally {
+      saveConfig({ handoffNudgeSteps: prevCfg.handoffNudgeSteps });
+    }
+
+    // 7. Compact tool JSON render (no pretty-print whitespace)
+    const ctxTool = registeredTools.find((t) => t.name === "team_memory_get_repo_context");
+    const rendered = ctxTool.output.render({}, { repo_id: "x", memories: [] });
+    assert.equal(rendered[0].text, '{"repo_id":"x","memories":[]}');
   });
 
-  it("blocks unsafe chained commands in RTK pre_run_command hook", () => {
+  it("tm-compress.mjs compresses noisy command output and preserves exit codes", () => {
+    const compressBin = path.join(AGY_ROOT, "bin", "tm-compress.mjs");
+    const okCmd = `node -e "for (let i=0;i<60;i++) console.log('✓ check '+i+' passed'); console.log('Tests: 60 passed');"`;
+    const okRes = spawnSync(
+      process.execPath,
+      [compressBin, "--platform", "antigravity", "--session", "c-comp", "--", okCmd],
+      {
+        encoding: "utf8",
+        env: { ...process.env, QDRANT_TEAM_MEMORY_CONFIG_DIR: CFG_DIR, QDRANT_TEAM_MEMORY_CACHE_DIR: CACHE_DIR },
+      }
+    );
+    assert.equal(okRes.status, 0);
+    assert.ok(okRes.stdout.includes("passing test lines collapsed"));
+
+    const failCmd = `node -e "for (let i=0;i<60;i++) console.log('✓ check '+i+' passed'); console.error('AssertionError: boom'); process.exit(2);"`;
+    const failRes = spawnSync(
+      process.execPath,
+      [compressBin, "--platform", "codex", "--session", "c-fail", "--", failCmd],
+      {
+        encoding: "utf8",
+        env: { ...process.env, QDRANT_TEAM_MEMORY_CONFIG_DIR: CFG_DIR, QDRANT_TEAM_MEMORY_CACHE_DIR: CACHE_DIR },
+      }
+    );
+    assert.equal(failRes.status, 2);
+    assert.ok((failRes.stdout + failRes.stderr).includes("AssertionError: boom"));
+    assert.ok(failRes.stdout.includes("passing test lines collapsed"));
+  });
+
+  it("blocks unsafe chained commands and supports embedded fallback in pre_run_command hook", () => {
     const res = spawnSync(process.execPath, [path.join(AGY_ROOT, "scripts", "pre_run_command.mjs")], {
       input: JSON.stringify({
         conversationId: "c1",
@@ -562,6 +731,24 @@ describe("Hooks, Telemetry, MCP & DSH Plugin", () => {
     const parsed = JSON.parse(res.stdout);
     assert.equal(parsed.decision, "allow");
     assert.equal(parsed.overwrite, undefined);
+
+    const piped = spawnSync(process.execPath, [path.join(AGY_ROOT, "scripts", "pre_run_command.mjs")], {
+      input: JSON.stringify({
+        conversationId: "c2",
+        toolCall: { name: "run_command", args: { CommandLine: "npx vitest run 2>&1 | tail -n 50" } },
+      }),
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        TM_DISABLE_EXTERNAL_RTK: "1",
+        QDRANT_TEAM_MEMORY_CONFIG_DIR: CFG_DIR,
+        QDRANT_TEAM_MEMORY_CACHE_DIR: CACHE_DIR,
+      },
+    });
+    assert.equal(piped.status, 0);
+    const parsedPiped = JSON.parse(piped.stdout);
+    assert.equal(parsedPiped.decision, "allow");
+    assert.ok(parsedPiped.overwrite?.CommandLine.includes("tm-compress.mjs"));
   });
 
   it("records and trims telemetry safely without leaving lockfiles behind", () => {
