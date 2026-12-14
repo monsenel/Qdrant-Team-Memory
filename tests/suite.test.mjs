@@ -781,10 +781,16 @@ describe("Hooks, Telemetry, MCP & DSH Plugin", () => {
   });
 
   it("loads OpenCode v2 plugin hooks, enforces Read Guard allowlist, and serves MCP", async () => {
-    const { default: ocPlugin } = await import(
+    const { default: ocPlugin, resolveNodeBinary } = await import(
       path.join(OPENCODE_ROOT, "plugin", "opencodeqdrant-teamMemory.js")
     );
+    const resolvedFromOc = resolveNodeBinary("/home/user/.opencode/bin/opencode");
+    assert.notEqual(resolvedFromOc, "/home/user/.opencode/bin/opencode");
+    assert.match(resolvedFromOc, /node(\.exe)?$/i);
+    assert.equal(resolveNodeBinary("/usr/bin/node"), "/usr/bin/node");
+
     const hooks = {};
+    const sessionHooks = {};
     const ocDir = path.join(TMP, "oc-allowed");
     const ocUnallowed = path.join(TMP, "oc-unallowed");
     fs.mkdirSync(ocDir, { recursive: true });
@@ -804,9 +810,15 @@ describe("Hooks, Telemetry, MCP & DSH Plugin", () => {
           hooks[name] = fn;
         },
       },
+      session: {
+        async hook(name, fn) {
+          sessionHooks[name] = fn;
+        },
+      },
     });
     assert.equal(typeof hooks["execute.before"], "function");
     assert.equal(typeof hooks["execute.after"], "function");
+    assert.equal(typeof sessionHooks["prompt"], "function");
 
     hooks["execute.before"]({ tool: "read", input: { filePath: unallowedBig }, sessionID: "oc-s1" });
 
@@ -868,6 +880,42 @@ describe("Hooks, Telemetry, MCP & DSH Plugin", () => {
     const briefPart = chatOut.parts.find((p) => p.synthetic && p.text.includes("[team-memory] repo="));
     assert.ok(briefPart);
     assert.ok(briefPart.text.length <= 440);
+
+    // Verify OpenCode 2.5.1 setup() execute.after (result.output + result.content) & error skip
+    const v2ShellEvent = {
+      tool: "shell",
+      sessionID: "oc-s1",
+      status: "completed",
+      input: { command: "npx vitest run" },
+      result: {
+        output: { exitCode: 0, output: verboseTestOut },
+        content: [{ type: "text", text: verboseTestOut }],
+      },
+    };
+    await hooks["execute.after"](v2ShellEvent);
+    assert.ok(v2ShellEvent.result.output.output.includes("passing test lines collapsed"));
+    assert.ok(v2ShellEvent.result.output.output.length < verboseTestOut.length);
+    assert.ok(v2ShellEvent.result.content[0].text.includes("passing test lines collapsed"));
+    assert.ok(v2ShellEvent.result.content[0].text.length < verboseTestOut.length);
+
+    const v2ErrEvent = {
+      tool: "shell",
+      sessionID: "oc-s1",
+      status: "error",
+      input: { command: "npx vitest run" },
+      result: { output: { exitCode: 1, output: verboseTestOut } },
+    };
+    await hooks["execute.after"](v2ErrEvent);
+    assert.equal(v2ErrEvent.result.output.output, verboseTestOut);
+
+    // Verify OpenCode 2.5.1 setup() session.hook("prompt") brief injection & idempotency
+    const promptEvent = { sessionID: "oc-v2-prompt", prompt: { text: "Please review big.js" } };
+    await sessionHooks["prompt"](promptEvent);
+    assert.ok(promptEvent.prompt.text.includes("<system-reminder>"));
+    assert.ok(promptEvent.prompt.text.includes("[team-memory] repo="));
+    const afterFirstPrompt = promptEvent.prompt.text;
+    await sessionHooks["prompt"](promptEvent);
+    assert.equal(promptEvent.prompt.text, afterFirstPrompt);
 
     // Verify OpenCode install.sh & uninstall.sh use mcp.servers schema
     const fakeOc = path.join(TMP, "fake-opencode-cfg");
