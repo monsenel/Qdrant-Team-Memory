@@ -47,7 +47,7 @@ jobs:
           node scripts/sync-and-pack.mjs --check
           node --test tests/suite.test.mjs packages/shared-core/test.mjs
           node scripts/sync-and-pack.mjs --archives
-          (cd dist && sha256sum -- *.tar.gz *.tgz *.zip > SHA256SUMS)
+          (cd dist && sha256sum -c SHA256SUMS)
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}

@@ -90,6 +90,7 @@ function packDshTgz() {
 }
 
 function packDistArchives() {
+  const archives = [path.basename(DSH_TGZ)];
   const stage = fs.mkdtempSync(path.join(os.tmpdir(), "team-memory-dist-"));
   try {
     for (const [src, manifestPath] of [
@@ -102,7 +103,7 @@ function packDistArchives() {
       const { version } = JSON.parse(fs.readFileSync(path.join(src, manifestPath), "utf8"));
       const tarName = `${folder}-${version}.tar.gz`;
       execFileSync("tar", ["-czf", path.join(DIST, tarName), "-C", PACKAGES, folder], { stdio: "inherit" });
-      packZip(PACKAGES, folder, version);
+      archives.push(tarName, packZip(PACKAGES, folder, version));
     }
 
     const folder = path.basename(DSH_SRC);
@@ -112,7 +113,10 @@ function packDistArchives() {
       fs.copyFileSync(path.join(DSH_SRC, entry), path.join(wrapper, entry));
     }
     fs.copyFileSync(DSH_TGZ, path.join(wrapper, path.basename(DSH_TGZ)));
-    packZip(stage, folder, DSH_MANIFEST.version);
+    archives.push(packZip(stage, folder, DSH_MANIFEST.version));
+    const checksums = archives.sort().map((name) => `${sha256(path.join(DIST, name))}  ${name}\n`);
+    fs.writeFileSync(path.join(DIST, "SHA256SUMS"), checksums.join(""));
+    console.log(`Wrote checksums for ${archives.length} archives`);
   } finally {
     fs.rmSync(stage, { recursive: true, force: true });
   }
@@ -125,6 +129,7 @@ function packZip(parent, folder, version) {
     execFileSync("zip", ["-qr", staged, folder], { cwd: parent, stdio: "inherit" });
     fs.copyFileSync(staged, target);
     console.log(`Packed ${path.relative(ROOT, target)}`);
+    return path.basename(target);
   } finally {
     fs.rmSync(staged, { force: true });
   }
