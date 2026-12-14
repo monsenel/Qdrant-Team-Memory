@@ -1,8 +1,12 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import { createRequire } from "node:module";
+import os from "node:os";
 import path from "node:path";
 
 import { getCacheDir } from "./config.js";
+
+const require = createRequire(import.meta.url);
 
 const MAX_LINES = 2000;
 const KEEP_LINES = 1500;
@@ -160,7 +164,16 @@ function categoryForEvent(ev) {
   }
 }
 
+function isSkeletonEvent(ev) {
+  return (ev.event === "read_guard_large" || ev.event === "bash_read_guard_large")
+    && ev.rawTokensEst > 0 && ev.contextBytes != null;
+}
+
 function eventMeasuredTokens(ev) {
+  if (isSkeletonEvent(ev)) {
+    const raw = Number(ev.rawTokensEst);
+    return { raw, saved: Math.max(0, raw - Math.round(ev.contextBytes / 4)) };
+  }
   const saved = Math.max(0, Number(ev.tokensSavedEst || 0));
   if (Number(ev.rawTokensEst) > 0) {
     return { raw: Math.round(Number(ev.rawTokensEst)), saved };
@@ -172,7 +185,48 @@ function eventMeasuredTokens(ev) {
   if (ev.event === "read_guard_dup" || ev.event === "bash_read_guard_dup") {
     return { raw: saved, saved };
   }
+  if ((ev.event === "read_guard_large" || ev.event === "bash_read_guard_large") && saved > 0) {
+    return { raw: saved + 350, saved };
+  }
   return { raw: 0, saved: 0 };
+}
+
+function loadOpenCodeSessionUsage(sessionIds) {
+  const out = new Map();
+  if (!Array.isArray(sessionIds) || !sessionIds.length || process.env.QDRANT_TM_DISABLE_HOST_DB === "1") {
+    return out;
+  }
+  const dbPath =
+    process.env.OPENCODE_DB_PATH || path.join(os.homedir(), ".local", "share", "opencode", "opencode.db");
+  if (!fs.existsSync(dbPath)) return out;
+  const ids = [...new Set(sessionIds.map((id) => String(id || "").trim()).filter(Boolean))];
+  if (!ids.length) return out;
+  try {
+    const { DatabaseSync } = require("node:sqlite");
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const placeholders = ids.map(() => "?").join(",");
+      const rows = db
+        .prepare(
+          `SELECT id, tokens_input, tokens_cache_read, tokens_cache_write, tokens_output FROM session_v2 WHERE id IN (${placeholders})`
+        )
+        .all(...ids);
+      for (const row of rows) {
+        if (!row?.id) continue;
+        out.set(String(row.id), {
+          inputTokens: Math.max(0, Math.round(Number(row.tokens_input) || 0)),
+          cachedTokens: Math.max(0, Math.round(Number(row.tokens_cache_read) || 0)),
+          cacheWriteTokens: Math.max(0, Math.round(Number(row.tokens_cache_write) || 0)),
+          outputTokens: Math.max(0, Math.round(Number(row.tokens_output) || 0)),
+        });
+      }
+    } finally {
+      db.close();
+    }
+  } catch {
+    // fail open if node:sqlite is unavailable or DB is unreadable
+  }
+  return out;
 }
 
 function computeNetTokenMetrics({
@@ -198,12 +252,9 @@ function computeNetTokenMetrics({
       : null;
   const baselineSource = inp > 0 && denom > 0 ? "actual" : "intercepted";
   const baselineTokensEst = baselineSource === "actual" ? denom : raw;
-  const savingsPct =
-    baselineSource === "actual"
-      ? netSavingsPct
-      : raw > 0
-        ? Math.max(0, Math.min(100, Math.round((mSaved / raw) * 1000) / 10))
-        : null;
+  const interceptedSavingsPct =
+    raw > 0 ? Math.max(0, Math.min(100, Math.round((mSaved / raw) * 1000) / 10)) : null;
+  const savingsPct = baselineSource === "actual" ? netSavingsPct : interceptedSavingsPct;
   return {
     contextBytes: bytes,
     emittedContextTokensEst,
@@ -212,6 +263,9 @@ function computeNetTokenMetrics({
     cachedTokens: cached,
     netSavingsPct,
     rawTokensEst: raw,
+    interceptedRawTokensEst: raw,
+    interceptedSavedEst: mSaved,
+    interceptedSavingsPct,
     baselineTokensEst,
     baselineSource,
     savingsPct,
@@ -290,6 +344,11 @@ function buildTimelineBuckets(events, numBuckets = 12) {
 
 export function readTelemetry({ sessionId = "", limit = 300 } = {}) {
   const all = readAllEvents();
+  // Large guards historically logged savings after subtracting the skeleton.
+  // Restore gross avoided input before the shared context deduction.
+  for (const ev of all) {
+    if (isSkeletonEvent(ev)) ev.tokensSavedEst = ev.rawTokensEst;
+  }
   const now = Date.now();
 
   const sessMap = new Map();
@@ -318,6 +377,8 @@ export function readTelemetry({ sessionId = "", limit = 300 } = {}) {
         memoryOps: 0,
         searchOps: 0,
         indexOps: 0,
+        _dbInputTokens: 0,
+        _dbCachedTokens: 0,
         _latSum: 0,
         _latCnt: 0,
       };
@@ -352,6 +413,27 @@ export function readTelemetry({ sessionId = "", limit = 300 } = {}) {
     if (ev.latencyMs > 0) {
       s._latSum += Number(ev.latencyMs);
       s._latCnt += 1;
+    }
+  }
+
+  const openCodeIdsNeedingUsage = [];
+  for (const s of sessMap.values()) {
+    if (s.platform === "opencode" && s.inputTokens === 0 && s.sessionId && s.sessionId !== "default") {
+      openCodeIdsNeedingUsage.push(s.sessionId);
+    }
+  }
+  if (openCodeIdsNeedingUsage.length) {
+    const usageById = loadOpenCodeSessionUsage(openCodeIdsNeedingUsage);
+    for (const s of sessMap.values()) {
+      if (s.platform === "opencode" && s.inputTokens === 0) {
+        const usage = usageById.get(s.sessionId);
+        if (usage && usage.inputTokens > 0) {
+          s._dbInputTokens = usage.inputTokens;
+          s._dbCachedTokens = usage.cachedTokens;
+          s.inputTokens = usage.inputTokens;
+          s.cachedTokens = usage.cachedTokens;
+        }
+      }
     }
   }
 
@@ -416,7 +498,9 @@ export function readTelemetry({ sessionId = "", limit = 300 } = {}) {
   let latSum = 0;
   let latCnt = 0;
 
+  const scopedKeys = new Set();
   for (const ev of scoped) {
+    scopedKeys.add(`${ev.platform || "unknown"}:${ev.sessionId || "default"}`);
     const tok = Number(ev.tokensSavedEst || 0);
     summary.tokensSavedEst += tok;
     const meas = eventMeasuredTokens(ev);
@@ -458,8 +542,10 @@ export function readTelemetry({ sessionId = "", limit = 300 } = {}) {
         break;
       case "search_memory":
       case "get_repo_context":
-      case "session_start":
         summary.memoriesRecalled += 1;
+        break;
+      case "session_start":
+        if (!/^0 memories\b/.test(ev.detail || "")) summary.memoriesRecalled += 1;
         break;
       case "index_repo":
       case "index_file":
@@ -480,6 +566,14 @@ export function readTelemetry({ sessionId = "", limit = 300 } = {}) {
     if (ev.latencyMs > 0) {
       op._latSum += Number(ev.latencyMs);
       op._latCnt += 1;
+    }
+  }
+
+  for (const key of scopedKeys) {
+    const s = sessMap.get(key);
+    if (s && s._dbInputTokens > 0) {
+      summary.inputTokens += s._dbInputTokens;
+      summary.cachedTokens += s._dbCachedTokens;
     }
   }
 
@@ -504,6 +598,12 @@ export function readTelemetry({ sessionId = "", limit = 300 } = {}) {
     lifetimeCachedTokens += Math.max(0, Number(ev.cachedTokens || 0));
     const p = String(ev.platform || "unknown");
     byPlatform[p] = (byPlatform[p] || 0) + tok;
+  }
+  for (const s of sessMap.values()) {
+    if (s._dbInputTokens > 0) {
+      lifetimeInputTokens += s._dbInputTokens;
+      lifetimeCachedTokens += s._dbCachedTokens;
+    }
   }
   const lifetime = {
     tokensSavedEst: lifetimeTokens,
