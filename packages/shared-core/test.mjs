@@ -243,7 +243,7 @@ test("agyqdrant-teamMemory stdio MCP server handles initialize, tools/list, get_
       JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }) + "\n"
     );
     const init = await waitForId(1);
-    assert.equal(init.result.serverInfo.name, "agyqdrant-teammemory");
+    assert.equal(init.result.serverInfo.name, "qdrant");
 
     proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }) + "\n");
     const list = await waitForId(2);
@@ -1004,5 +1004,70 @@ test("chooseCommandRewrite wraps safe semicolon-batched Codex commands and rejec
   } finally {
     if (prevDisable === undefined) delete process.env.TM_DISABLE_EXTERNAL_RTK;
     else process.env.TM_DISABLE_EXTERNAL_RTK = prevDisable;
+  }
+});
+
+test("saveMemory resolves short supersedesId prefixes and ignores malformed IDs", async () => {
+  const env = withTempEnv();
+  const fullId = "1521aca0-1111-4222-8333-444455556666";
+  const payloadCalls = [];
+  const server = http.createServer((req, res) => {
+    let raw = "";
+    req.on("data", (c) => (raw += c));
+    req.on("end", () => {
+      const body = raw ? JSON.parse(raw) : {};
+      res.setHeader("content-type", "application/json");
+      const urlPath = (req.url || "").split("?")[0];
+      if (urlPath === "/collections/team_memories/exists") {
+        return res.end(JSON.stringify({ result: { exists: true } }));
+      }
+      if (urlPath === "/collections/team_memories" && req.method === "GET") {
+        return res.end(
+          JSON.stringify({ result: { status: "green", config: { params: { vectors: { size: 1024 } } } } })
+        );
+      }
+      if (urlPath === "/collections/team_memories/index") {
+        return res.end(JSON.stringify({ result: { status: "completed" } }));
+      }
+      if (urlPath === "/collections/team_memories/points/scroll") {
+        return res.end(JSON.stringify({ result: { points: [{ id: fullId, payload: { active: true } }], next_page_offset: null } }));
+      }
+      if (urlPath === "/collections/team_memories/points/payload") {
+        payloadCalls.push(body);
+        return res.end(JSON.stringify({ result: { status: "completed" } }));
+      }
+      if (urlPath === "/collections/team_memories/points") {
+        return res.end(JSON.stringify({ result: { status: "completed" } }));
+      }
+      res.statusCode = 404;
+      res.end(JSON.stringify({ status: { error: "unexpected" } }));
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = server.address().port;
+  const repo = path.join(env.tmp, "repo");
+  fs.mkdirSync(repo, { recursive: true });
+  const cfg = saveConfig({ qdrantUrl: `http://127.0.0.1:${port}`, embedProvider: "builtin" });
+
+  try {
+    const r1 = await saveMemory(
+      { repoPath: repo, content: "New decision", kind: "decision", supersedesId: "1521aca0" },
+      cfg
+    );
+    assert.ok(r1.id, JSON.stringify(r1));
+    assert.equal(payloadCalls.length, 1);
+    assert.deepEqual(payloadCalls[0].points, [fullId]);
+    assert.deepEqual(payloadCalls[0].payload, { active: false });
+
+    const r2 = await saveMemory(
+      { repoPath: repo, content: "Another decision", kind: "decision", supersedesId: "},ServerName:" },
+      cfg
+    );
+    assert.ok(r2.id);
+    assert.equal(payloadCalls.length, 1);
+  } finally {
+    server.close();
+    env.cleanup();
   }
 });
