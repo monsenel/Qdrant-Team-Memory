@@ -8,7 +8,13 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { buildFileSkeleton, chunkFile, extractSymbolSlice } from "./chunker.js";
-import { chooseCommandRewrite, compressCommandOutput, extractBashReadTarget } from "./compressor.js";
+import {
+  chooseCommandRewrite,
+  compressCommandOutput,
+  extractBashReadTarget,
+  extractBashReadTargets,
+  bashReadGuardPaths,
+} from "./compressor.js";
 import {
   addPolicyRule,
   isPathAllowed,
@@ -984,6 +990,77 @@ test("compressor.js compacts noisy test/git/generic output, respects RTK_BYPASS=
   assert.equal(extractBashReadTarget("sed -i 's/a/b/' src/big.ts", ws), null);
   assert.equal(extractBashReadTarget("cat src/big.ts | grep foo", ws), null);
   assert.equal(extractBashReadTarget("cat src/big.ts > out.txt", ws), null);
+
+  // 6. Chained multi-file bash reads
+  assert.equal(
+    extractBashReadTarget("cat docs/A.md && echo '---' && cat docs/B.md", ws)?.bounded,
+    false
+  );
+  assert.equal(extractBashReadTarget("cat report2>/dev/null", ws), null);
+  assert.equal(extractBashReadTarget("cat report2 2>/dev/null", ws).filePath, path.join(ws, "report2"));
+  assert.equal(extractBashReadTarget("cat report 2 >/dev/null", ws), null);
+  assert.deepEqual(bashReadGuardPaths("cat small; head -5 bounded; cat huge; cat small", ws),
+    [path.join(ws, "small"), path.join(ws, "huge")]);
+  const chainedTargets = extractBashReadTargets(
+    "cd /repo && sed -n '1,360p' api.ts && echo '---' && cat keys.ts",
+    ws
+  );
+  assert.equal(chainedTargets.length, 2);
+  assert.equal(chainedTargets[0].filePath, "/repo/api.ts");
+  assert.equal(chainedTargets[1].filePath, "/repo/keys.ts");
+  assert.equal(
+    extractBashReadTarget("cd /repo && sed -n '1,360p' api.ts && echo '---' && cat keys.ts", ws)?.bounded,
+    false
+  );
+  assert.equal(
+    extractBashReadTarget("sed -n '1,80p' a.ts; sed -n '1,80p' b.ts", ws)?.bounded,
+    true
+  );
+  assert.equal(
+    extractBashReadTarget("sed -n '1,150p' a.ts && sed -n '1,150p' b.ts && sed -n '1,150p' c.ts", ws)?.bounded,
+    false
+  );
+  assert.equal(extractBashReadTarget("npm test && cat log.txt", ws), null);
+
+  // 7. Intentional bounded single code slices are never mid-chopped
+  const longCodeSlice = Array.from({ length: 120 }, (_, i) => `export const line_${i} = "${"x".repeat(80)}";`).join("\n");
+  assert.ok(longCodeSlice.length > 9000);
+  const sliceRes = compressCommandOutput("sed -n '1,120p' big.ts", longCodeSlice);
+  assert.equal(sliceRes.compressed, false);
+  assert.equal(sliceRes.text, longCodeSlice);
+
+  // 8. Lossless grouped grep/rg compression preserves all match lines & caps minified blobs
+  const grepLines = [];
+  for (let i = 1; i <= 40; i++) {
+    const f = `frontend/src/v2/features/workspace/components/PanelItem${(i % 3) + 1}.tsx`;
+    const body = i === 1 ? "const minified = '" + "a".repeat(380) + "';" : `const val${i} = useWorkspaceHook(${i});`;
+    grepLines.push(`${f}:${i}:${body}`);
+  }
+  const grepRes = compressCommandOutput("grep -rn 'useWorkspaceHook' frontend/src", grepLines.join("\n"));
+  assert.equal(grepRes.compressed, true);
+  assert.equal(grepRes.mode, "search");
+  assert.ok(grepRes.text.includes("frontend/src/v2/features/workspace/components/PanelItem1.tsx:"));
+  for (let i = 1; i <= 40; i++) {
+    assert.ok(grepRes.text.includes(`L${i}:`), `missing L${i}`);
+  }
+  assert.ok(!grepRes.text.includes("a".repeat(200)));
+
+  // 9. wc -l compaction keeps largest files + total line
+  const wcLines = Array.from({ length: 80 }, (_, i) => `  ${(i + 1) * 10} src/mod_${i}.ts`);
+  wcLines.push("  32400 total");
+  const wcRes = compressCommandOutput("wc -l src/*.ts", wcLines.join("\n"));
+  assert.equal(wcRes.compressed, true);
+  assert.equal(wcRes.mode, "wc");
+  assert.ok(wcRes.text.includes("800 src/mod_79.ts"));
+  assert.ok(wcRes.text.includes("omitted 55 smaller files"));
+  assert.ok(wcRes.text.includes("32400 total"));
+  const wcRaw = [...wcLines, "wc: missing: No such file or directory"].join("\n");
+  for (const [flag, unit] of [["-c", "bytes"], ["-w", "words"], ["--chars", "chars"], ["-l", "lines"]]) {
+    const res = compressCommandOutput("wc " + flag + " src/*", wcRaw);
+    assert.ok(res.text.includes("15400 " + unit));
+    assert.ok(res.text.includes("wc: missing: No such file or directory"));
+  }
+  assert.equal(compressCommandOutput("wc -l -c src/*", wcRaw).text, wcRaw);
 });
 
 test("compact brief, deduplicated code hints, and new telemetry event mappings", async () => {
