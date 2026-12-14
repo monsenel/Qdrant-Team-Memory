@@ -484,7 +484,6 @@ export function extractBashReadTarget(command, cwd = process.cwd()) {
 }
 
 const SIMPLE_UNSAFE_TOKENS = ["|", "||", ";", ">", "<", "$(", "`", "\n"];
-const COMPLEX_UNSAFE_RE = /(\|\||;|`|\n|<<|\$\(|&(?!&))/;
 const ALLOW_PREFIXES = [
   "git status",
   "git diff",
@@ -525,9 +524,11 @@ const ALLOW_PREFIXES = [
   "grep",
   "find",
 ];
-const SAFE_FILTER_PREFIXES = ["head", "tail", "grep", "rg", "sort", "uniq", "wc", "cut", "awk", "sed", "tr"];
+const SAFE_INSPECT_PREFIXES = [...ALLOW_PREFIXES, "ls", "tree", "cat", "nl", "head", "tail", "sed -n", "wc"];
+const SAFE_FILTER_PREFIXES = ["head", "tail", "grep", "rg", "sort", "uniq", "wc", "cut", "awk", "sed", "tr", "cat"];
 const SAFE_CD_RE = /^cd\s+[^;&|`$()<>]+$/;
 const INTERACTIVE_CMD_RE = /\b(vim|vi|nano|less|more|top|htop|ssh|screen|tmux|watch)\b/;
+const SED_INPLACE_RE = /\bsed\b.*\s(?:-[a-zA-Z]*i|--in-place)\b/;
 
 export function shellQuote(str) {
   return "'" + String(str).replace(/'/g, "'\\''") + "'";
@@ -570,37 +571,149 @@ function isSimpleAllowlisted(cmd) {
   return hasAllowed;
 }
 
+function splitTopLevel(str, separators) {
+  const parts = [];
+  let cur = "";
+  let quote = "";
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    if (quote === "'") {
+      cur += ch;
+      if (ch === "'") quote = "";
+      continue;
+    }
+    if (quote === '"') {
+      cur += ch;
+      if (ch === "\\" && i + 1 < str.length) {
+        cur += str[++i];
+      } else if (ch === '"') {
+        quote = "";
+      }
+      continue;
+    }
+    if (ch === "\\" && i + 1 < str.length) {
+      cur += ch + str[++i];
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      cur += ch;
+      continue;
+    }
+    let matchedSep = "";
+    for (const sep of separators) {
+      if (str.startsWith(sep, i)) {
+        matchedSep = sep;
+        break;
+      }
+    }
+    if (matchedSep) {
+      parts.push(cur.trim());
+      cur = "";
+      i += matchedSep.length - 1;
+      continue;
+    }
+    cur += ch;
+  }
+  if (quote) return null;
+  parts.push(cur.trim());
+  return parts.filter(Boolean);
+}
+
+function stripBenignRedirectsAndValidateTopLevel(cmd) {
+  let out = "";
+  let quote = "";
+  for (let i = 0; i < cmd.length; i++) {
+    const ch = cmd[i];
+    if (quote === "'") {
+      out += ch;
+      if (ch === "'") quote = "";
+      continue;
+    }
+    if (quote === '"') {
+      out += ch;
+      if (ch === "\\" && i + 1 < cmd.length) {
+        out += cmd[++i];
+      } else if (ch === '"') {
+        quote = "";
+      }
+      continue;
+    }
+    if (ch === "\\" && i + 1 < cmd.length) {
+      out += ch + cmd[++i];
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      out += ch;
+      continue;
+    }
+
+    // Outside quotes: check benign redirects first
+    const rest = cmd.slice(i);
+    const benign = rest.match(/^(?:2>&1|1>&2|(?:2|1|&)?>>?\s*\/dev\/null)(?=\s|$|[;&|])/);
+    if (benign) {
+      i += benign[0].length - 1;
+      continue;
+    }
+
+    if (ch === "\n" || ch === "`" || ch === "<" || ch === ">") return null;
+    if (cmd.startsWith("$(", i) || cmd.startsWith("||", i)) return null;
+    if (ch === "&") {
+      if (cmd[i + 1] === "&") {
+        out += "&&";
+        i += 1;
+        continue;
+      }
+      return null;
+    }
+    out += ch;
+  }
+  return quote ? null : out;
+}
+
+function matchesPrefix(seg, prefixes) {
+  return prefixes.some((p) => seg === p || seg.startsWith(p + " "));
+}
+
 function isSafeNoisyCommand(cmd) {
   if (!cmd || cmd.includes("RTK_BYPASS=1") || cmd.includes("tm-compress.mjs")) return false;
   if (INTERACTIVE_CMD_RE.test(cmd)) return false;
-  // Strip benign stderr-to-stdout / /dev/null redirects before checking unsafe operators
-  const cleanedRedirects = cmd
-    .replace(/\b2>&1\b/g, "")
-    .replace(/\b1>&2\b/g, "")
-    .replace(/\b(?:2|1|&)?>\s*\/dev\/null\b/g, "");
-  if (COMPLEX_UNSAFE_RE.test(cleanedRedirects)) return false;
-  if (/[><]/.test(cleanedRedirects)) return false;
 
-  const andSegs = cleanedRedirects.split("&&").map((s) => s.trim()).filter(Boolean);
-  if (!andSegs.length) return false;
-  let hasAllowed = false;
-  for (const seg of andSegs) {
+  const cleaned = stripBenignRedirectsAndValidateTopLevel(cmd);
+  if (!cleaned) return false;
+
+  const batchSegs = splitTopLevel(cleaned, ["&&", ";"]);
+  if (!batchSegs || !batchSegs.length) return false;
+
+  let hasAllowPrefix = false;
+  let hasInspect = false;
+  let hasPipe = false;
+
+  for (const seg of batchSegs) {
     if (SAFE_CD_RE.test(seg)) continue;
-    const pipeParts = seg.split("|").map((p) => p.trim()).filter(Boolean);
-    if (!pipeParts.length) return false;
+    const pipeParts = splitTopLevel(seg, ["|"]);
+    if (!pipeParts || !pipeParts.length) return false;
+    if (pipeParts.length > 1) hasPipe = true;
+
     const first = pipeParts[0];
-    if (!ALLOW_PREFIXES.some((p) => first === p || first.startsWith(p + " "))) {
+    if (SED_INPLACE_RE.test(first)) return false;
+    if (matchesPrefix(first, ALLOW_PREFIXES)) {
+      hasAllowPrefix = true;
+      hasInspect = true;
+    } else if (matchesPrefix(first, SAFE_INSPECT_PREFIXES)) {
+      hasInspect = true;
+    } else {
       return false;
     }
-    hasAllowed = true;
+
     for (let i = 1; i < pipeParts.length; i++) {
       const pf = pipeParts[i];
-      if (!SAFE_FILTER_PREFIXES.some((p) => pf === p || pf.startsWith(p + " "))) {
-        return false;
-      }
+      if (SED_INPLACE_RE.test(pf)) return false;
+      if (!matchesPrefix(pf, SAFE_FILTER_PREFIXES)) return false;
     }
   }
-  return hasAllowed;
+  return hasAllowPrefix || (hasInspect && (batchSegs.length > 1 || hasPipe));
 }
 
 export function chooseCommandRewrite(cmd, { platform = "unknown", sessionId = "default", compressBin = "" } = {}) {

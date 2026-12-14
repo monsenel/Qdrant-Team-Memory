@@ -8,7 +8,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { buildFileSkeleton, chunkFile, extractSymbolSlice } from "./chunker.js";
-import { compressCommandOutput, extractBashReadTarget } from "./compressor.js";
+import { chooseCommandRewrite, compressCommandOutput, extractBashReadTarget } from "./compressor.js";
 import {
   addPolicyRule,
   isPathAllowed,
@@ -705,6 +705,14 @@ test("codexqdrant-teamMemory install.sh and uninstall.sh preserve existing CODEX
       assert.ok(toml.includes("[marketplaces.local-qdrant-plugins]"));
       assert.ok(toml.includes('codexqdrant-teammemory@local-qdrant-plugins'));
       assert.ok(fs.existsSync(path.join(codexHome, "plugins/cache/local-qdrant-plugins/codexqdrant-teammemory")));
+      const mktHooks = JSON.parse(
+        fs.readFileSync(
+          path.join(codexHome, "marketplaces/local-qdrant-plugins/plugins/codexqdrant-teammemory/hooks/hooks.json"),
+          "utf8"
+        )
+      );
+      const preCmd = mktHooks.hooks.PreToolUse[0].hooks[0].command;
+      assert.ok(path.isAbsolute(preCmd) && preCmd.endsWith("scripts/pre_tool_use.mjs"));
     } else {
       assert.ok(toml.includes("[mcp_servers.codexqdrant_teammemory]"));
       assert.ok(fs.existsSync(path.join(codexHome, "skills/qdrant-team-memory-handoff/SKILL.md")));
@@ -966,5 +974,35 @@ test("compact brief, deduplicated code hints, and new telemetry event mappings",
     assert.equal(tel.summary.tokensSavedEst, 1500);
   } finally {
     env.cleanup();
+  }
+});
+
+test("chooseCommandRewrite wraps safe semicolon-batched Codex commands and rejects unsafe ones", () => {
+  const compressBin = path.join(CODEX_DIR, "bin/tm-compress.mjs");
+  const opts = { platform: "codex", sessionId: "s-batch", compressBin };
+
+  const prevDisable = process.env.TM_DISABLE_EXTERNAL_RTK;
+  process.env.TM_DISABLE_EXTERNAL_RTK = "1";
+  try {
+    const c1 = chooseCommandRewrite("cd frontend/src/v2; rg -n 'scope|default' components/workspace", opts);
+    assert.equal(c1?.mode, "tm_compress");
+    assert.ok(c1.command.includes("tm-compress.mjs"));
+
+    const c2 = chooseCommandRewrite(
+      "sed -n '68,135p;219,233p' src/v2/workspaces/service.ts; cat src/v2/workspaces/migration.ts | tail -105",
+      opts
+    );
+    assert.equal(c2?.mode, "tm_compress");
+
+    const c3 = chooseCommandRewrite("git show 7429d7be | grep '^+'; rg -n '<Button' src 2>&1", opts);
+    assert.equal(c3?.mode, "tm_compress");
+
+    assert.equal(chooseCommandRewrite("rm -rf /tmp/x; git status", opts), null);
+    assert.equal(chooseCommandRewrite("sed -i 's/a/b/' file.ts; git diff", opts), null);
+    assert.equal(chooseCommandRewrite("cat a.txt > out.txt; git status", opts), null);
+    assert.equal(chooseCommandRewrite("RTK_BYPASS=1 cd frontend; rg -n foo src", opts), null);
+  } finally {
+    if (prevDisable === undefined) delete process.env.TM_DISABLE_EXTERNAL_RTK;
+    else process.env.TM_DISABLE_EXTERNAL_RTK = prevDisable;
   }
 });
