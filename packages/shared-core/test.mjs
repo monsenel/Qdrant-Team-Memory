@@ -343,10 +343,12 @@ test("Antigravity read_guard, session_start, and run_command hooks behave cleanl
     });
     assert.equal(s2.decision, "deny");
 
-    // 3. SessionStart fails open even if Qdrant is down
+    // 3. SessionStart emits compact <= 400-char brief even if Qdrant is down
     saveConfig({ qdrantUrl: "http://127.0.0.1:19999", hooks: { postEditIndex: false } });
     const ss = runHook("scripts/session_start.mjs", { workspacePaths: [ws] });
-    assert.ok(ss.injectSteps?.[0]?.systemMessage?.systemMessage?.includes("[team-memory]"));
+    const ssMsg = ss.injectSteps?.[0]?.systemMessage?.systemMessage || "";
+    assert.ok(ssMsg.includes("[team-memory]"));
+    assert.ok(ssMsg.length <= 400, `Expected compact brief <= 400 chars, got ${ssMsg.length}`);
 
     // 4. run_command skips mutating git commit
     const rc = runHook("scripts/pre_run_command.mjs", {
@@ -354,6 +356,46 @@ test("Antigravity read_guard, session_start, and run_command hooks behave cleanl
     });
     assert.equal(rc.decision, "allow");
     assert.equal(rc.overwrite, undefined);
+
+    // 5. pre_run_command enforces bashReadGuard (even when rtkRewrite is false) & cross-hook dup
+    saveConfig({ qdrantUrl: "http://127.0.0.1:19999", hooks: { readGuard: true, bashReadGuard: true, rtkRewrite: false } });
+    const s3 = runHook(rgScript, {
+      conversationId: convId,
+      stepIdx: 6,
+      workspacePaths: [ws],
+      toolCall: { args: { Path: smallFile } },
+    });
+    assert.equal(s3.decision, "allow");
+    const bashDup = runHook("scripts/pre_run_command.mjs", {
+      conversationId: convId,
+      stepIdx: 7,
+      cwd: ws,
+      workspacePaths: [ws],
+      toolCall: { args: { CommandLine: "cat small.py" } },
+    });
+    assert.equal(bashDup.decision, "deny");
+    assert.ok(bashDup.reason.includes("Duplicate unchanged bash read"));
+
+    const big2 = path.join(ws, "big2.py");
+    fs.writeFileSync(big2, bigLines.join("\n"));
+    const bashLarge = runHook("scripts/pre_run_command.mjs", {
+      conversationId: convId,
+      stepIdx: 8,
+      cwd: ws,
+      workspacePaths: [ws],
+      toolCall: { args: { CommandLine: "cat big2.py" } },
+    });
+    assert.equal(bashLarge.decision, "deny");
+    assert.ok(bashLarge.reason.includes("## Symbols"));
+
+    const bashBounded = runHook("scripts/pre_run_command.mjs", {
+      conversationId: convId,
+      stepIdx: 9,
+      cwd: ws,
+      workspacePaths: [ws],
+      toolCall: { args: { CommandLine: "sed -n '1,40p' big2.py" } },
+    });
+    assert.equal(bashBounded.decision, "allow");
   } finally {
     env.cleanup();
   }
@@ -1068,6 +1110,103 @@ test("saveMemory resolves short supersedesId prefixes and ignores malformed IDs"
     assert.equal(payloadCalls.length, 1);
   } finally {
     server.close();
+    env.cleanup();
+  }
+});
+
+test("searchCode applies capped lexical re-ranking above dense floor without exceeding 1.0", async () => {
+  const env = withTempEnv();
+  const server = http.createServer((req, res) => {
+    let raw = "";
+    req.on("data", (c) => (raw += c));
+    req.on("end", () => {
+      res.setHeader("content-type", "application/json");
+      const urlPath = (req.url || "").split("?")[0];
+      if (urlPath === "/collections/code_chunks/exists") {
+        return res.end(JSON.stringify({ result: { exists: true } }));
+      }
+      if (urlPath === "/collections/code_chunks" && req.method === "GET") {
+        return res.end(
+          JSON.stringify({ result: { status: "green", config: { params: { vectors: { size: 1024 } } } } })
+        );
+      }
+      if (urlPath === "/collections/code_chunks/index") {
+        return res.end(JSON.stringify({ result: { status: "completed" } }));
+      }
+      if (urlPath === "/collections/code_chunks/points/query") {
+        return res.end(
+          JSON.stringify({
+            result: {
+              points: [
+                { id: "1", score: 0.55, payload: { file_path: "src/a.js", symbol_name: "otherHelper", start_line: 1, end_line: 10 } },
+                { id: "2", score: 0.45, payload: { file_path: "src/compressor.js", symbol_name: "extractBashReadTarget", start_line: 10, end_line: 30 } },
+                { id: "3", score: 0.25, payload: { file_path: "src/legacy.js", symbol_name: "extractBashReadTarget", start_line: 1, end_line: 5 } },
+                { id: "4", score: 0.95, payload: { file_path: "src/extractBashReadTarget.js", symbol_name: "extractBashReadTarget", start_line: 1, end_line: 5 } },
+              ],
+            },
+          })
+        );
+      }
+      res.statusCode = 404;
+      res.end(JSON.stringify({ status: { error: "unexpected" } }));
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = server.address().port;
+  const repo = path.join(env.tmp, "repo");
+  fs.mkdirSync(repo, { recursive: true });
+  const cfg = saveConfig({ qdrantUrl: `http://127.0.0.1:${port}`, embedProvider: "builtin" });
+
+  try {
+    const res = await searchCode(repo, "extractBashReadTarget", 4, cfg, { skipEvent: true });
+    assert.equal(res.results.length, 4);
+    assert.equal(res.results[0].file_path, "src/extractBashReadTarget.js");
+    assert.equal(res.results[0].score, 1);
+    assert.equal(res.results[1].file_path, "src/compressor.js");
+    assert.equal(res.results[1].score, 0.6);
+    assert.equal(res.results[2].file_path, "src/a.js");
+    assert.equal(res.results[3].file_path, "src/legacy.js");
+    assert.equal(res.results[3].score, 0.25);
+  } finally {
+    server.close();
+    env.cleanup();
+  }
+});
+
+test("telemetry tracks emitted context overhead, inputTokens, cachedTokens, and netSavingsPct", () => {
+  const env = withTempEnv();
+  try {
+    clearTelemetry();
+    recordEvent({
+      platform: "antigravity",
+      sessionId: "s-net",
+      event: "session_start",
+      tokensSavedEst: 0,
+      contextBytes: 400,
+      inputTokens: 8000,
+      cachedTokens: 6000,
+    });
+    recordEvent({
+      platform: "antigravity",
+      sessionId: "s-net",
+      event: "read_guard_dup",
+      tokensSavedEst: 2100,
+      inputTokens: 1000,
+      cachedTokens: 500,
+    });
+
+    const tel = readTelemetry({ sessionId: "s-net" });
+    assert.equal(tel.summary.contextBytes, 400);
+    assert.equal(tel.summary.emittedContextTokensEst, 100);
+    assert.equal(tel.summary.netTokensSavedEst, 2000);
+    assert.equal(tel.summary.inputTokens, 9000);
+    assert.equal(tel.summary.cachedTokens, 6500);
+    // 2000 / (9000 + 2000) = 18.18% -> 18.2
+    assert.equal(tel.summary.netSavingsPct, 18.2);
+    assert.equal(tel.currentSession?.netSavingsPct, 18.2);
+    assert.equal(tel.lifetime.netTokensSavedEst, 2000);
+  } finally {
     env.cleanup();
   }
 });
