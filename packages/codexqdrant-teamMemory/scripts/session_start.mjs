@@ -5,13 +5,10 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { isPathAllowed, loadConfig } from "../core/config.js";
-import {
-  formatSessionBrief,
-  getRepoContext,
-  gitMetadata,
-  resolveRepoRoot,
-} from "../core/store.js";
+import { computeRepoId, recentMemories, resolveRepoRoot } from "../core/store.js";
 import { recordEvent } from "../core/telemetry.js";
+
+const MAX_BRIEF_CHARS = 400;
 
 function failOpen() {
   process.stdout.write(JSON.stringify({ continue: true }) + "\n");
@@ -44,8 +41,8 @@ async function main() {
   const repoRoot = resolveRepoRoot(rawRepo);
   if (!isPathAllowed(repoRoot).allowed) failOpen();
 
-  let queued = false;
   const sessId = String(payload.session_id || payload.conversationId || "default");
+  const repoId = computeRepoId(repoRoot);
   const t0 = Date.now();
   try {
     if (cfg.hooks.postEditIndex) {
@@ -59,47 +56,46 @@ async function main() {
         env: { ...process.env, QDRANT_TM_PLATFORM: "codex", QDRANT_TM_SESSION_ID: sessId },
       });
       child.unref();
-      queued = true;
     }
   } catch {
     // non-fatal
   }
 
-  let brief = "";
+  let memories;
   try {
-    const ctxData = await Promise.race([
-      getRepoContext(repoRoot, cfg, { platform: "codex", sessionId: sessId, skipEvent: true }),
-      new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), 3500)),
+    memories = await Promise.race([
+      recentMemories(repoId, 2, cfg, true),
+      new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), 3500).unref()),
     ]);
-    const meta = gitMetadata(repoRoot);
-    const repoMap =
-      ctxData.repo_map && !String(ctxData.repo_map).startsWith("Not indexed yet.")
-        ? ctxData.repo_map
-        : "";
-    brief = formatSessionBrief(ctxData.repo_id, meta, ctxData.memories || [], repoMap, queued);
-    recordEvent({
-      platform: "codex",
-      sessionId: sessId,
-      repoId: ctxData.repo_id,
-      event: "session_start",
-      latencyMs: Date.now() - t0,
-      tokensSavedEst: (ctxData.memories?.length || 0) * 120 + (repoMap ? 400 : 0),
-      detail: `${ctxData.memories?.length || 0} memories loaded`,
-      ok: true,
-    });
   } catch {
     failOpen();
   }
 
-  if (!brief.trim()) failOpen();
+  if (!memories.length) failOpen();
+  const header = `[team-memory] repo=${repoId}`.slice(0, 200);
+  const lineBudget = Math.floor((MAX_BRIEF_CHARS - header.length) / memories.length) - 1;
+  const lines = memories.map(({ kind, content }) =>
+    `- [${kind}] ${content.replace(/\s+/g, " ").trim()}`.slice(0, lineBudget).replace(/[\uD800-\uDBFF]$/, "")
+  );
+  const brief = [header, ...lines].join("\n");
+  recordEvent({
+    platform: "codex",
+    sessionId: sessId,
+    repoId,
+    event: "session_start",
+    latencyMs: Date.now() - t0,
+    contextBytes: Buffer.byteLength(brief, "utf8"),
+    detail: `${memories.length} memories loaded`,
+  });
   process.stdout.write(
     JSON.stringify({
       continue: true,
       hookSpecificOutput: {
         hookEventName: "SessionStart",
-        additionalContext: brief.trim(),
+        additionalContext: brief,
       },
-    }) + "\n"
+    }) + "\n",
+    () => process.exit(0)
   );
 }
 
