@@ -25,6 +25,7 @@ const MAX_FILE_BYTES = 200_000;
 const MAX_SYMBOL_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_MEMORY_SCROLL = 5000;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const UUID_PREFIX_RE = /^[0-9a-f][0-9a-f-]{3,35}$/i;
 const MAX_REPO_MAP_CHARS = 5000;
 const MAX_CTX_REPO_MAP_CHARS = 1600;
 const MAX_BRIEF_CHARS = 1800;
@@ -762,7 +763,12 @@ export async function saveMemory(
   try {
     await ensureMemoryCollection(cfg);
     if (String(supersedesId || "").trim()) {
-      await setPayload(cfg, cfg.memoryCollection, { active: false }, [String(supersedesId).trim()]);
+      const resolved = await resolveMemoryPointId(supersedesId, cfg, {
+        must: [{ key: "repo_id", match: { value: repoId } }],
+      });
+      if (resolved.status === "found") {
+        await setPayload(cfg, cfg.memoryCollection, { active: false }, resolved.matches);
+      }
     }
     const id = crypto.randomUUID();
     const createdAt = new Date().toISOString();
@@ -930,23 +936,23 @@ export async function listMemories(repoId = "", limit = 200, cfg = loadConfig())
   return items.slice(0, safeLimit);
 }
 
-export async function deleteMemory(idOrPrefix, cfg = loadConfig()) {
+/** Resolve a full memory UUID or unique hex prefix against Qdrant. */
+async function resolveMemoryPointId(idOrPrefix, cfg, filter = undefined) {
   const needle = String(idOrPrefix || "").trim();
   if (!needle) return { status: "not_found", matches: [] };
-  await ensureMemoryCollection(cfg);
-
   if (UUID_RE.test(needle)) {
     const found = await getPointsByIds(cfg, cfg.memoryCollection, [needle]);
     if (!found.length) return { status: "not_found", matches: [] };
-    const exactId = String(found[0].id);
-    await deletePointsByIds(cfg, cfg.memoryCollection, [exactId]);
-    return { status: "deleted", matches: [exactId] };
+    return { status: "found", matches: [String(found[0].id)] };
+  }
+  if (!UUID_PREFIX_RE.test(needle)) {
+    return { status: "invalid", matches: [] };
   }
 
   let match = null;
   let offset = null;
   do {
-    const page = await scrollPoints(cfg, cfg.memoryCollection, undefined, 200, offset);
+    const page = await scrollPoints(cfg, cfg.memoryCollection, filter, 200, offset);
     for (const pt of page.points) {
       const id = String(pt.id);
       if (!id.startsWith(needle)) continue;
@@ -957,9 +963,20 @@ export async function deleteMemory(idOrPrefix, cfg = loadConfig()) {
   } while (offset !== null);
 
   if (match === null) return { status: "not_found", matches: [] };
-  const matches = [match];
-  await deletePointsByIds(cfg, cfg.memoryCollection, matches);
-  return { status: "deleted", matches };
+  return { status: "found", matches: [match] };
+}
+
+export async function deleteMemory(idOrPrefix, cfg = loadConfig()) {
+  const needle = String(idOrPrefix || "").trim();
+  if (!needle) return { status: "not_found", matches: [] };
+  await ensureMemoryCollection(cfg);
+
+  const res = await resolveMemoryPointId(needle, cfg);
+  if (res.status !== "found") {
+    return { status: res.status === "invalid" ? "not_found" : res.status, matches: res.matches };
+  }
+  await deletePointsByIds(cfg, cfg.memoryCollection, res.matches);
+  return { status: "deleted", matches: res.matches };
 }
 
 export async function pruneHandoffs(repoId, keep = 3, cfg = loadConfig()) {
