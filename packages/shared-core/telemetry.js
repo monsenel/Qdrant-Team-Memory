@@ -236,6 +236,7 @@ function computeNetTokenMetrics({
   contextBytes = 0,
   inputTokens = 0,
   cachedTokens = 0,
+  missingUsageSessions = 0,
 }) {
   const saved = Number(tokensSavedEst || 0);
   const bytes = Math.max(0, Number(contextBytes || 0));
@@ -246,11 +247,12 @@ function computeNetTokenMetrics({
   const raw = Math.max(0, Number(rawTokensEst || 0));
   const mSaved = Math.max(0, Number(measuredSavedEst || 0));
   const denom = inp + netTokensSavedEst;
+  const hasBaseline = missingUsageSessions === 0 && inp > 0 && denom > 0;
   const netSavingsPct =
-    inp > 0 && denom > 0
-      ? Math.max(-100, Math.min(100, Math.round((netTokensSavedEst / denom) * 1000) / 10))
+    hasBaseline
+      ? Math.round((netTokensSavedEst / denom) * 1000) / 10
       : null;
-  const baselineSource = inp > 0 && denom > 0 ? "actual" : "intercepted";
+  const baselineSource = hasBaseline ? "actual" : "intercepted";
   const baselineTokensEst = baselineSource === "actual" ? denom : raw;
   const interceptedSavingsPct =
     raw > 0 ? Math.max(0, Math.min(100, Math.round((mSaved / raw) * 1000) / 10)) : null;
@@ -261,6 +263,8 @@ function computeNetTokenMetrics({
     netTokensSavedEst,
     inputTokens: inp,
     cachedTokens: cached,
+    missingUsageSessions,
+    inputBaselineTokensEst: hasBaseline ? denom : null,
     netSavingsPct,
     rawTokensEst: raw,
     interceptedRawTokensEst: raw,
@@ -448,7 +452,7 @@ export function readTelemetry({ sessionId = "", limit = 300 } = {}) {
       active: now - (Date.parse(s.lastEventAt) || 0) <= ACTIVE_WINDOW_MS,
       eventCount: s.eventCount,
       tokensSavedEst: s.tokensSavedEst,
-      ...computeNetTokenMetrics(s),
+      ...computeNetTokenMetrics({ ...s, missingUsageSessions: s.inputTokens ? 0 : 1 }),
       readBlocks: s.readBlocks,
       rtkRewrites: s.rtkRewrites,
       hintsInjected: s.hintsInjected,
@@ -569,8 +573,11 @@ export function readTelemetry({ sessionId = "", limit = 300 } = {}) {
     }
   }
 
+  // Never divide savings from multiple sessions by a subset of their host input.
+  summary.missingUsageSessions = 0;
   for (const key of scopedKeys) {
     const s = sessMap.get(key);
+    if (!s?.inputTokens) summary.missingUsageSessions += 1;
     if (s && s._dbInputTokens > 0) {
       summary.inputTokens += s._dbInputTokens;
       summary.cachedTokens += s._dbCachedTokens;
@@ -619,6 +626,7 @@ export function readTelemetry({ sessionId = "", limit = 300 } = {}) {
       contextBytes: lifetimeContextBytes,
       inputTokens: lifetimeInputTokens,
       cachedTokens: lifetimeCachedTokens,
+      missingUsageSessions: sessions.filter((s) => !s.inputTokens).length,
     }),
     byPlatform,
   };
