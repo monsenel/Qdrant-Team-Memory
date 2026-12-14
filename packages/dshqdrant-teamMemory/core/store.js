@@ -604,11 +604,50 @@ export async function indexFile(repoPath, filePath, cfg = loadConfig(), meta = {
   }
 }
 
+const SEARCH_STOPWORDS = new Set([
+  "the", "and", "for", "with", "from", "that", "this", "what", "when", "where",
+  "which", "into", "onto", "about", "have", "does", "are", "was", "were", "can",
+  "could", "should", "would", "how", "why", "use", "using", "src", "packages",
+  "test", "tests", "js", "ts", "mjs", "cjs", "tsx", "jsx", "py", "go", "md",
+  "json", "yml", "yaml",
+]);
+
+function extractSearchTokens(query) {
+  const raw = String(query || "").toLowerCase().match(/[a-z0-9_]{3,}/g) || [];
+  const out = [];
+  const seen = new Set();
+  for (const tok of raw) {
+    if (SEARCH_STOPWORDS.has(tok) || seen.has(tok)) continue;
+    seen.add(tok);
+    out.push(tok);
+  }
+  return out;
+}
+
+function lexicalBoost(queryTokens, filePath, symbolName) {
+  if (!queryTokens.length) return 0;
+  const symLower = String(symbolName || "").toLowerCase();
+  const pathLower = String(filePath || "").toLowerCase();
+  const baseLower = path.basename(pathLower, path.extname(pathLower));
+  let boost = 0;
+  let matched = 0;
+  for (const tok of queryTokens) {
+    if (tok === symLower || tok === baseLower) {
+      boost += 0.15;
+    } else if (symLower.includes(tok) || pathLower.includes(tok)) {
+      matched++;
+    }
+  }
+  boost += matched * 0.05;
+  return Math.min(0.22, boost);
+}
+
 export async function searchCode(repoPath, query, topK = 5, cfg = loadConfig(), meta = {}) {
   const t0 = Date.now();
   const repoRoot = resolveRepoRoot(repoPath);
   const repoId = computeRepoId(repoRoot);
   const limit = Math.max(1, Math.min(Number(topK) || 5, 15));
+  const candidateLimit = Math.min(30, limit * 3);
   try {
     await ensureCodeCollection(cfg);
     const [vec] = await embedBatch([query], cfg);
@@ -617,20 +656,28 @@ export async function searchCode(repoPath, query, topK = 5, cfg = loadConfig(), 
       cfg.codeCollection,
       vec,
       { must: [{ key: "repo_id", match: { value: repoId } }] },
-      limit
+      candidateLimit
     );
-    const results = hits.map((h) => {
-      const p = h.payload || {};
-      return {
-        file_path: p.file_path || "",
-        symbol_name: p.symbol_name || "",
-        symbol_kind: p.symbol_kind || "",
-        start_line: p.start_line || 1,
-        end_line: p.end_line || 1,
-        signature: p.signature || "",
-        score: Math.round(Number(h.score || 0) * 10000) / 10000,
-      };
-    });
+    const queryTokens = extractSearchTokens(query);
+    const results = hits
+      .map((h) => {
+        const p = h.payload || {};
+        const denseScore = Number(h.score || 0);
+        const boost =
+          denseScore >= 0.30 ? lexicalBoost(queryTokens, p.file_path || "", p.symbol_name || "") : 0;
+        const combined = Math.min(1, Math.max(0, denseScore + boost));
+        return {
+          file_path: p.file_path || "",
+          symbol_name: p.symbol_name || "",
+          symbol_kind: p.symbol_kind || "",
+          start_line: p.start_line || 1,
+          end_line: p.end_line || 1,
+          signature: p.signature || "",
+          score: Math.round(combined * 10000) / 10000,
+        };
+      })
+      .sort((a, b) => b.score - a.score)
+      .slice(0, limit);
     if (!meta.skipEvent) {
       recordEvent({
         ...meta,
@@ -1222,6 +1269,7 @@ export async function buildCompactBrief(repoPath, cfg = loadConfig(), meta = {})
       event: "session_start",
       latencyMs: Date.now() - t0,
       tokensSavedEst: 0,
+      contextBytes: Buffer.byteLength(text, "utf8"),
       detail: `${memories.length} memories (${text.length}ch)`,
       ok: true,
     });
@@ -1277,6 +1325,7 @@ export async function buildDeduplicatedHints(repoPath, promptText, recentPointer
       event: "code_hints",
       latencyMs: Date.now() - t0,
       tokensSavedEst,
+      contextBytes: Buffer.byteLength(text, "utf8"),
       detail: `${emittedKeys.length} hints (${text.length}ch)`,
       ok: true,
     });
