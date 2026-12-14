@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-pack:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Check shared-core parity
+        run: node scripts/sync-and-pack.mjs --check
+      - name: Run test suites
+        run: node --test tests/suite.test.mjs packages/shared-core/test.mjs
+      - name: Build and verify archives
+        run: |
+          node scripts/sync-and-pack.mjs --archives
+          for name in agyqdrant-teamMemory codexqdrant-teamMemory opencodeqdrant-teamMemory zcodeqdrant-teamMemory dshqdrant-teamMemory; do
+            ls -la dist/"$name"-*.zip
+          done
+          ls -la dist/dshqdrant-teamMemory-*.tgz
