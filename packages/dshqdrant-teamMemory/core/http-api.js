@@ -1,5 +1,12 @@
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+
 import {
   addPolicyRule,
+  ensureDefaultConfigExists,
+  getCacheDir,
   getConfigPath,
   isPathAllowed,
   loadConfig,
@@ -311,4 +318,189 @@ export function createApiHandler(options = {}) {
       return sendJson(res, code, { error: String(err?.message || err || "Internal error") });
     }
   };
+}
+
+function getUiPidPath() {
+  return path.join(getCacheDir(), "config-ui.pid");
+}
+
+function readUiPidFile() {
+  try {
+    return JSON.parse(fs.readFileSync(getUiPidPath(), "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function writeUiPidFile(info) {
+  try {
+    const p = getUiPidPath();
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, JSON.stringify(info), "utf8");
+  } catch {
+    // ignore
+  }
+}
+
+function removeUiPidFile(expectedPid = null) {
+  try {
+    const p = getUiPidPath();
+    if (expectedPid !== null) {
+      const cur = readUiPidFile();
+      if (cur && cur.pid !== expectedPid) return;
+    }
+    if (fs.existsSync(p)) fs.unlinkSync(p);
+  } catch {
+    // ignore
+  }
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isUiPortListening(port, timeoutMs = 300) {
+  return new Promise((resolve) => {
+    const req = http.get(`http://127.0.0.1:${port}/api/health`, (res) => {
+      res.resume();
+      resolve(res.statusCode >= 200 && res.statusCode < 500);
+    });
+    req.setTimeout(timeoutMs, () => {
+      req.destroy();
+      resolve(false);
+    });
+    req.on("error", () => resolve(false));
+  });
+}
+
+async function stopConfigUi(port) {
+  const info = readUiPidFile();
+  if (!info || !isPidAlive(info.pid)) {
+    removeUiPidFile();
+    return { stopped: false, reason: "not_running" };
+  }
+  try {
+    process.kill(info.pid, "SIGTERM");
+  } catch {
+    removeUiPidFile(info.pid);
+    return { stopped: false, reason: "not_running" };
+  }
+  const deadline = Date.now() + 1500;
+  while (Date.now() < deadline && (isPidAlive(info.pid) || (await isUiPortListening(port, 150)))) {
+    await new Promise((r) => setTimeout(r, 75));
+  }
+  removeUiPidFile(info.pid);
+  return { stopped: true, pid: info.pid };
+}
+
+export async function ensureDetachedConfigUi(scriptPath) {
+  if (process.env.AGY_TM_NO_UI_SERVER === "1") return false;
+  const cfg = ensureDefaultConfigExists();
+  const port = Number(process.env.PORT || cfg.configUiPort || 8769);
+  const info = readUiPidFile();
+  if (info && isPidAlive(info.pid)) return false;
+  if (await isUiPortListening(port, 250)) return false;
+  try {
+    const child = spawn(process.execPath, [scriptPath, "--daemon"], {
+      detached: true,
+      stdio: "ignore",
+      env: { ...process.env },
+    });
+    child.unref();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function runConfigUiCli({ uiTitle = "qdrant-teamMemory", scriptPath }) {
+  const cfg = ensureDefaultConfigExists();
+  const port = Number(process.env.PORT || cfg.configUiPort || 8769);
+  const arg = String(process.argv[2] || "").trim().toLowerCase();
+
+  if (arg === "status") {
+    const info = readUiPidFile();
+    const pidAlive = Boolean(info && isPidAlive(info.pid));
+    const listening = await isUiPortListening(port, 300);
+    console.log(
+      JSON.stringify({
+        running: listening,
+        pid: pidAlive ? info.pid : null,
+        port,
+        url: `http://127.0.0.1:${port}`,
+      })
+    );
+    return;
+  }
+
+  if (arg === "stop") {
+    const res = await stopConfigUi(port);
+    console.log(
+      res.stopped
+        ? `Stopped ${uiTitle} Config UI (PID ${res.pid}).`
+        : `${uiTitle} Config UI is not running (no managed PID).`
+    );
+    return;
+  }
+
+  if (arg === "restart") {
+    await stopConfigUi(port);
+    const child = spawn(process.execPath, [scriptPath, "--daemon"], {
+      detached: true,
+      stdio: "ignore",
+      env: { ...process.env },
+    });
+    child.unref();
+    const deadline = Date.now() + 2000;
+    while (Date.now() < deadline && !(await isUiPortListening(port, 150))) {
+      await new Promise((r) => setTimeout(r, 75));
+    }
+    console.log(`${uiTitle} Config UI running at: http://127.0.0.1:${port}`);
+    return;
+  }
+
+  const handler = createApiHandler({
+    apiPrefix: "/api",
+    uiTitle,
+    serveHtmlAtRoot: true,
+  });
+  const server = http.createServer((req, res) => {
+    void handler(req, res);
+  });
+  const cleanup = () => {
+    removeUiPidFile(process.pid);
+    try {
+      server.close();
+    } catch {
+      // ignore
+    }
+  };
+  process.on("SIGTERM", () => {
+    cleanup();
+    process.exit(0);
+  });
+  process.on("SIGINT", () => {
+    cleanup();
+    process.exit(0);
+  });
+  server.on("error", (err) => {
+    removeUiPidFile(process.pid);
+    if (arg !== "--daemon") {
+      console.error(`Failed to start ${uiTitle} Config UI on 127.0.0.1:${port}: ${err?.message || err}`);
+      process.exit(1);
+    }
+    process.exit(0);
+  });
+  server.listen(port, "127.0.0.1", () => {
+    writeUiPidFile({ pid: process.pid, port, script: scriptPath, startedAt: new Date().toISOString() });
+    if (arg !== "--daemon") {
+      console.log(`${uiTitle} Config UI running at: http://127.0.0.1:${port}`);
+    }
+  });
 }
