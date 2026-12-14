@@ -361,7 +361,13 @@ function renderPanel() {
       return true;
     });
     const selEv = state.selectedEvent || filteredEvents[0] || null;
-    const platEntries = Object.entries(life.byPlatform || {});
+    const curSess = state.selectedSession ? (tel.currentSession || sessions.find(s => s.key === state.selectedSession) || null) : null;
+    const activePlat = curSess?.platform || '';
+    const platEntries = activePlat
+      ? [[activePlat, sum.tokensSavedEst || 0]]
+      : Object.entries(life.byPlatform || {});
+    const platSessCount = activePlat ? sessions.filter(s => s.platform === activePlat).length : (life.sessionCount || 0);
+    const platTotalTok = activePlat ? (life.byPlatform?.[activePlat] ?? sum.tokensSavedEst ?? 0) : (life.tokensSavedEst || 0);
 
     el.innerHTML =
       '<div class="sess-bar">' +
@@ -381,7 +387,7 @@ function renderPanel() {
       '<div><div class="eyebrow" style="color:#86efac">Token Savings Spotlight · '+(state.selectedSession ? 'Selected Session' : 'All Sessions')+'</div>' +
       '<div class="savings-big">'+fmtNum(sum.tokensSavedEst)+' <span style="font-size:15px;font-weight:600;color:#bbf7d0">tok ('+fmtTok(sum.tokensSavedEst)+')'+(sum.baselineTokensEst > 0 && sum.savingsPct != null ? ' · <span style="color:#fde68a">'+sum.savingsPct+'%</span> <span style="color:#a7f3d0;font-weight:500">of '+fmtNum(sum.baselineTokensEst)+' '+(sum.baselineSource==='actual'?'actual':'intercepted')+'</span>' : '')+'</span></div></div>' +
       '<div class="savings-sub">' +
-      '<div><div class="muted">All-Time Total Saved</div><div class="mono" style="color:#e9edf5;font-weight:700">'+fmtNum(life.tokensSavedEst||0)+' tok · '+(life.sessionCount||0)+' sessions</div></div>' +
+      '<div><div class="muted">'+(activePlat ? esc(activePlat.toUpperCase())+' Total Saved' : 'All-Time Total Saved')+'</div><div class="mono" style="color:#e9edf5;font-weight:700">'+fmtNum(platTotalTok)+' tok · '+platSessCount+' sessions</div></div>' +
       '<div><div class="muted">Full-File Reads Avoided</div><div class="mono" style="color:#93c5fd;font-weight:700">~'+fmtNum(sum.equivFullReadsAvoided||0)+' files</div></div>' +
       '<div><div class="muted">Est. Cost Avoided</div><div class="mono" style="color:#fcd34d;font-weight:700">$'+Number(sum.estCostSavedUsd?.standard||0).toFixed(3)+' @ $3/M · $'+Number(sum.estCostSavedUsd?.deepseek||0).toFixed(4)+' DeepSeek</div></div>' +
       (platEntries.length ? '<div><div class="muted">By Platform</div><div class="row" style="gap:5px;margin-top:2px">'+platEntries.map(([p,v])=>'<span class="pbadge '+esc(p)+'">'+esc(p)+' '+fmtTok(v)+'</span>').join('')+'</div></div>' : '') +
