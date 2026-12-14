@@ -31,10 +31,30 @@ See the [archive installation guide](dist/README.md) for the filenames and comma
 
 ## Configure your workspace
 
-1. Reopen your harness. In Codex, Antigravity, OpenCode, or ZCode, open the dashboard at `http://127.0.0.1:8769` after the plugin starts. In DeepSeek Harness, open **Team Memory**.
+1. Reopen your harness. In Codex, Antigravity, OpenCode, or ZCode, the plugin starts the standalone **Config & Live Session Web UI** in the background at `http://127.0.0.1:8769`. In DeepSeek Harness, open **Team Memory**.
 2. Under **Configuration**, enter your Qdrant endpoint and an API key if required. Test the connection and save.
 3. Under **Allowlist**, add the project folder you want to index. Adding a parent folder includes its subfolders. Use an exclude rule to omit a subfolder.
 4. Open an allowlisted project. Try asking the assistant to find a function or recall a project decision.
+
+### Live Session & Config Web UI
+
+![Live Session & Token Savings Dashboard](assets/live-dashboard.png)
+
+Open **`http://127.0.0.1:8769`** in any browser to inspect live savings and manage Qdrant:
+
+- **Live Session:** Filter by **All Sessions** or click any session pill (`antigravity`, `opencode`, `codex`, `zcode`, `dsh`) to scope the **Token Savings Spotlight** (saved tokens, `%` of baseline, net overhead, cost avoided, and category breakdown), timeline, and event inspector.
+- **Configuration & Allowlist:** Update Qdrant URL/API key, embedding provider (`auto`, `ollama`, `openai`, `builtin`), hook toggles, and workspace allowlist/exclude rules.
+- **Repositories & Memories:** Inspect indexed chunks per repository and browse or prune stored memories.
+
+The Web UI runs as a detached background process independent of your IDE/CLI. Manage it anytime from any terminal:
+
+```sh
+# Start in foreground, or manage the background daemon:
+node ~/.gemini/config/plugins/agyqdrant-teamMemory/bin/config-ui.mjs status
+node ~/.gemini/config/plugins/agyqdrant-teamMemory/bin/config-ui.mjs restart
+node ~/.gemini/config/plugins/agyqdrant-teamMemory/bin/config-ui.mjs stop
+```
+*(In Codex, OpenCode, or ZCode, replace `agyqdrant-teamMemory` with that plugin's installed `bin/config-ui.mjs` path, or pass `PORT=<port>` to use a custom port.)*
 
 > **OpenCode CLI & OpenCode Desktop UI upgrades:** Both OpenCode CLI (`~/.opencode/bin/`) and OpenCode Desktop UI (`~/.config/ai.opencode.desktop/`) keep their own binaries separate from user configuration in `~/.config/opencode/` and `~/.config/qdrant-team-memory/`. Upgrading or installing OpenCode UI/CLI preserves the plugin, MCP registration, and allowlist automatically.
 
