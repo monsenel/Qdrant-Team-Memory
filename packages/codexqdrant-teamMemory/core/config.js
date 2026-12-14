@@ -17,12 +17,15 @@ export const DEFAULT_CONFIG = {
   openaiModel: "text-embedding-3-small",
   embedDim: 1024,
   configUiPort: 8769,
+  handoffNudgeSteps: 120,
   hooks: {
     sessionBrief: true,
     codeHints: true,
     readGuard: true,
+    bashReadGuard: true,
     rtkRewrite: true,
     postEditIndex: true,
+    handoffNudge: true,
   },
 };
 
@@ -104,6 +107,7 @@ export function normalizeConfig(raw = {}) {
   }
   const embedDim = Number(raw.embedDim);
   const configUiPort = Number(raw.configUiPort);
+  const handoffNudgeSteps = Number(raw.handoffNudgeSteps);
   const provider = String(raw.embedProvider || DEFAULT_CONFIG.embedProvider).toLowerCase();
   const validProviders = new Set(["auto", "ollama", "openai", "builtin"]);
 
@@ -135,6 +139,10 @@ export function normalizeConfig(raw = {}) {
       Number.isFinite(configUiPort) && configUiPort >= 1024 && configUiPort <= 65535
         ? Math.trunc(configUiPort)
         : DEFAULT_CONFIG.configUiPort,
+    handoffNudgeSteps:
+      Number.isFinite(handoffNudgeSteps) && handoffNudgeSteps >= 40 && handoffNudgeSteps <= 1000
+        ? Math.trunc(handoffNudgeSteps)
+        : DEFAULT_CONFIG.handoffNudgeSteps,
     hooks,
   };
 }
