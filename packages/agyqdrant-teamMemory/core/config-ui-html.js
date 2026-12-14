@@ -379,7 +379,7 @@ function renderPanel() {
       '<div class="savings-hero">' +
       '<div class="savings-top">' +
       '<div><div class="eyebrow" style="color:#86efac">Token Savings Spotlight · '+(state.selectedSession ? 'Selected Session' : 'All Sessions')+'</div>' +
-      '<div class="savings-big">'+fmtNum(sum.tokensSavedEst)+' <span style="font-size:15px;font-weight:600;color:#bbf7d0">tok ('+fmtTok(sum.tokensSavedEst)+')</span></div></div>' +
+      '<div class="savings-big">'+fmtNum(sum.tokensSavedEst)+' <span style="font-size:15px;font-weight:600;color:#bbf7d0">tok ('+fmtTok(sum.tokensSavedEst)+')'+(sum.baselineTokensEst > 0 && sum.savingsPct != null ? ' · <span style="color:#fde68a">'+sum.savingsPct+'%</span> <span style="color:#a7f3d0;font-weight:500">of '+fmtNum(sum.baselineTokensEst)+' '+(sum.baselineSource==='actual'?'actual':'intercepted')+'</span>' : '')+'</span></div></div>' +
       '<div class="savings-sub">' +
       '<div><div class="muted">All-Time Total Saved</div><div class="mono" style="color:#e9edf5;font-weight:700">'+fmtNum(life.tokensSavedEst||0)+' tok · '+(life.sessionCount||0)+' sessions</div></div>' +
       '<div><div class="muted">Full-File Reads Avoided</div><div class="mono" style="color:#93c5fd;font-weight:700">~'+fmtNum(sum.equivFullReadsAvoided||0)+' files</div></div>' +

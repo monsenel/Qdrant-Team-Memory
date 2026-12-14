@@ -1204,8 +1204,26 @@ test("telemetry tracks emitted context overhead, inputTokens, cachedTokens, and 
     assert.equal(tel.summary.cachedTokens, 6500);
     // 2000 / (9000 + 2000) = 18.18% -> 18.2
     assert.equal(tel.summary.netSavingsPct, 18.2);
+    assert.equal(tel.summary.savingsPct, 18.2);
+    assert.equal(tel.summary.baselineSource, "actual");
+    assert.equal(tel.summary.baselineTokensEst, 11000);
     assert.equal(tel.currentSession?.netSavingsPct, 18.2);
     assert.equal(tel.lifetime.netTokensSavedEst, 2000);
+
+    // Without actual inputTokens, falls back to intercepted baseline
+    clearTelemetry();
+    recordEvent({
+      platform: "antigravity",
+      sessionId: "s-est",
+      event: "get_symbol",
+      tokensSavedEst: 750,
+      rawTokensEst: 1000,
+    });
+    const estTel = readTelemetry({ sessionId: "s-est" });
+    assert.equal(estTel.summary.baselineSource, "intercepted");
+    assert.equal(estTel.summary.baselineTokensEst, 1000);
+    assert.equal(estTel.summary.savingsPct, 75);
+    assert.equal(estTel.summary.netSavingsPct, null);
   } finally {
     env.cleanup();
   }
