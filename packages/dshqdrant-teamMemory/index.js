@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
-import { compressCommandOutput, extractBashReadTarget } from "./core/compressor.js";
+import { compressCommandOutput, bashReadGuardPaths } from "./core/compressor.js";
 import { buildFileSkeleton } from "./core/chunker.js";
 import { ensureDefaultConfigExists, expandUser, isPathAllowed, loadConfig } from "./core/config.js";
 import { createApiHandler } from "./core/http-api.js";
@@ -25,7 +25,7 @@ export const name = "dshqdrant-teamMemory";
 export const inject = ["tools"];
 
 const API_PREFIX = "/api/dshqdrant-teammemory";
-const READ_WINDOW = 12;
+const READ_WINDOW = 48;
 const LARGE_LINE_THRESHOLD = 400;
 
 function toLosslessJson(value) {
@@ -234,7 +234,7 @@ export function apply(ctx) {
       ).trim();
       const baseCwd = workspaceHint || process.cwd();
 
-      let filePath = "";
+      let paths = [];
       let isBounded = false;
       let isBash = false;
 
@@ -242,24 +242,19 @@ export function apply(ctx) {
         const rawPath = String(args.file_path || args.path || "").trim();
         if (!rawPath) return undefined;
         const expanded = expandUser(rawPath);
-        filePath = path.isAbsolute(expanded) ? path.resolve(expanded) : path.resolve(baseCwd, expanded);
+        paths = [path.isAbsolute(expanded) ? path.resolve(expanded) : path.resolve(baseCwd, expanded)];
         const offset = args.offset;
         const limit = args.limit;
         isBounded = offset !== undefined && limit !== undefined && Number(limit) > 0;
       } else if (toolName === "bash" && cfg.hooks.bashReadGuard) {
         const cmd = String(args.command || args.cmd || "").trim();
-        const target = extractBashReadTarget(cmd, baseCwd);
-        if (!target || target.bounded) return undefined;
-        filePath = target.filePath;
-        isBounded = false;
+        paths = bashReadGuardPaths(cmd, baseCwd);
         isBash = true;
       } else {
         return undefined;
       }
 
-      if (!filePath || !fs.existsSync(filePath)) return undefined;
-      if (!isPathAllowed(filePath).allowed) return undefined;
-
+      if (!paths.length) return undefined;
       const sessKey = String(execution?.agent?.session?.id || execution?.sessionId || "dsh-session");
       let st = sessionReads.get(sessKey);
       if (!st) {
@@ -272,66 +267,77 @@ export function apply(ctx) {
       }
       st.step += 1;
 
-      const sha1 = getFileSha1(filePath);
-      if (!isBounded && sha1) {
-        const repoId = computeRepoId(resolveRepoRoot(workspaceHint || path.dirname(filePath)));
-        const stat = fs.statSync(filePath);
-        const prev = st.reads.get(filePath);
-        if (prev && prev.sha1 === sha1 && st.step - prev.step <= READ_WINDOW) {
-          st.reads.delete(filePath);
-          recordEvent({
-            platform: "dsh",
-            sessionId: sessKey,
-            repoId,
-            event: isBash ? "bash_read_guard_dup" : "read_guard_dup",
-            tokensSavedEst: Math.max(200, Math.round(stat.size / 4)),
-            detail: `${path.basename(filePath)} (unchanged since step ${prev.step})`,
-            ok: true,
-          });
-          return {
-            reason: `Blocked duplicate full read of ${path.basename(filePath)} (unchanged since step ${prev.step}). Reuse the prior read output, pass offset+limit, or use team_memory_get_symbol (retry once if strictly required).`,
-          };
-        }
+      const pendingReads = new Map();
+      for (const filePath of paths) {
+        if (!filePath || !fs.existsSync(filePath)) continue;
+        if (!isPathAllowed(filePath).allowed) continue;
 
-        if (stat.isFile() && stat.size <= 512_000) {
-          const raw = fs.readFileSync(filePath);
-          if (!raw.subarray(0, 4096).includes(0)) {
-            const text = raw.toString("utf8");
-            const lineCount = text.split(/\r?\n/).length;
-            if (lineCount > LARGE_LINE_THRESHOLD) {
-              const warnKey = `${filePath}:${sha1}`;
-              if (!st.largeWarned.has(warnKey)) {
-                st.largeWarned.add(warnKey);
-                if (st.largeWarned.size > 80) {
-                  st.largeWarned = new Set([...st.largeWarned].slice(-60));
+        if (!fs.statSync(filePath).isFile()) continue;
+        const sha1 = getFileSha1(filePath);
+        if (!isBounded && sha1) {
+          const repoId = computeRepoId(resolveRepoRoot(workspaceHint || path.dirname(filePath)));
+          const stat = fs.statSync(filePath);
+          const prev = st.reads.get(filePath);
+          if (prev && prev.sha1 === sha1 && st.step - prev.step <= READ_WINDOW) {
+            st.reads.delete(filePath);
+            recordEvent({
+              platform: "dsh",
+              sessionId: sessKey,
+              repoId,
+              event: isBash ? "bash_read_guard_dup" : "read_guard_dup",
+              tokensSavedEst: Math.max(200, Math.round(stat.size / 4)),
+              rawTokensEst: Math.max(200, Math.round(stat.size / 4)),
+              detail: `${path.basename(filePath)} (unchanged since step ${prev.step})`,
+              ok: true,
+            });
+            return {
+              reason: `Blocked duplicate full read of ${path.basename(filePath)} (unchanged since step ${prev.step}). Reuse the prior read output, pass offset+limit, or use team_memory_get_symbol (retry once if strictly required).`,
+            };
+          }
+
+          if (stat.isFile() && stat.size <= 512_000) {
+            const raw = fs.readFileSync(filePath);
+            if (!raw.subarray(0, 4096).includes(0)) {
+              const text = raw.toString("utf8");
+              const lineCount = text.split(/\r?\n/).length;
+              if (lineCount > LARGE_LINE_THRESHOLD) {
+                const warnKey = `${filePath}:${sha1}`;
+                if (!st.largeWarned.has(warnKey)) {
+                  st.largeWarned.add(warnKey);
+                  if (st.largeWarned.size > 80) {
+                    st.largeWarned = new Set([...st.largeWarned].slice(-60));
+                  }
+                  let skel = buildFileSkeleton(path.basename(filePath), text);
+                  if (skel.length > 1400 && skel.includes("## Symbols")) {
+                    skel = skel.slice(skel.indexOf("## Symbols"), skel.indexOf("## Symbols") + 1400);
+                  }
+                  recordEvent({
+                    platform: "dsh",
+                    sessionId: sessKey,
+                    repoId,
+                    event: isBash ? "bash_read_guard_large" : "read_guard_large",
+                    tokensSavedEst: Math.round(text.length / 4),
+                    rawTokensEst: Math.round(text.length / 4),
+                    contextBytes: Buffer.byteLength(skel, "utf8"),
+                    detail: `${path.basename(filePath)} (${lineCount} lines -> skeleton)`,
+                    ok: true,
+                  });
+                  return {
+                    reason: `File ${path.basename(filePath)} has ${lineCount} lines (>400). Use team_memory_get_symbol or bounded read/sed instead, or retry once if a full read is strictly required.\n${skel}`,
+                  };
                 }
-                let skel = buildFileSkeleton(path.basename(filePath), text);
-                if (skel.length > 1400 && skel.includes("## Symbols")) {
-                  skel = skel.slice(skel.indexOf("## Symbols"), skel.indexOf("## Symbols") + 1400);
-                }
-                recordEvent({
-                  platform: "dsh",
-                  sessionId: sessKey,
-                  repoId,
-                  event: isBash ? "bash_read_guard_large" : "read_guard_large",
-                  tokensSavedEst: Math.max(250, Math.round((text.length - skel.length) / 4)),
-                  detail: `${path.basename(filePath)} (${lineCount} lines -> skeleton)`,
-                  ok: true,
-                });
-                return {
-                  reason: `File ${path.basename(filePath)} has ${lineCount} lines (>400). Use team_memory_get_symbol or bounded read/sed instead, or retry once if a full read is strictly required.\n${skel}`,
-                };
               }
             }
           }
+          pendingReads.set(filePath, { step: st.step, sha1 });
         }
-        st.reads.set(filePath, { step: st.step, sha1 });
-        if (st.reads.size > 80) {
-          const kept = [...st.reads.entries()]
-            .sort((a, b) => Number(a[1]?.step || 0) - Number(b[1]?.step || 0))
-            .slice(-60);
-          st.reads = new Map(kept);
-        }
+      }
+      for (const [key, value] of pendingReads) st.reads.set(key, value);
+      if (st.reads.size > 80) {
+        const kept = [...st.reads.entries()]
+          .sort((a, b) => Number(a[1]?.step || 0) - Number(b[1]?.step || 0))
+          .slice(-60);
+        st.reads = new Map(kept);
       }
     } catch {
       // Fail open on guard errors

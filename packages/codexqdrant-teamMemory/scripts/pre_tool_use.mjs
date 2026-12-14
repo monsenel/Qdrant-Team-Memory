@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { buildFileSkeleton } from "../core/chunker.js";
-import { chooseCommandRewrite, extractBashReadTarget } from "../core/compressor.js";
+import { chooseCommandRewrite, bashReadGuardPaths } from "../core/compressor.js";
 import { expandUser, isPathAllowed, loadConfig } from "../core/config.js";
 import { computeRepoId, resolveRepoRoot } from "../core/store.js";
 import { recordEvent } from "../core/telemetry.js";
@@ -14,7 +14,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const COMPRESS_BIN = path.resolve(HERE, "../bin/tm-compress.mjs");
 
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
-const DUPLICATE_WINDOW_CALLS = 12;
+const DUPLICATE_WINDOW_CALLS = 48;
 const LARGE_LINE_THRESHOLD = 400;
 
 function allow(updatedInput = null) {
@@ -97,24 +97,24 @@ async function main() {
 
     // Check bash file-read guard first
     if (cfg.hooks.readGuard && cfg.hooks.bashReadGuard) {
-      const target = extractBashReadTarget(cmd, baseCwd);
-      if (target && !target.bounded) {
+      const sessId = String(payload.session_id || payload.conversationId || "default").replace(
+        /[^a-zA-Z0-9._-]/g,
+        "_"
+      );
+      const statePath = path.join(os.tmpdir(), `codex-tm-read-${sessId}.json`);
+      const state = loadState(statePath);
+      state.step = Number(state.step || 0) + 1;
+      const pendingReads = {};
+      for (const filePath of bashReadGuardPaths(cmd, baseCwd)) {
         let resolved;
         let stat;
         try {
-          resolved = fs.realpathSync(target.filePath);
+          resolved = fs.realpathSync(filePath);
           stat = fs.statSync(resolved);
         } catch {
           resolved = null;
         }
         if (resolved && stat?.isFile() && isPathAllowed(resolved).allowed) {
-          const sessId = String(payload.session_id || payload.conversationId || "default").replace(
-            /[^a-zA-Z0-9._-]/g,
-            "_"
-          );
-          const statePath = path.join(os.tmpdir(), `codex-tm-read-${sessId}.json`);
-          const state = loadState(statePath);
-          state.step = Number(state.step || 0) + 1;
           const key = `${resolved}|null|null`;
           if (!state.reads || typeof state.reads !== "object") state.reads = {};
           const prev = state.reads[key];
@@ -134,6 +134,7 @@ async function main() {
               repoId: computeRepoId(resolveRepoRoot(path.dirname(resolved))),
               event: "bash_read_guard_dup",
               tokensSavedEst: Math.max(200, Math.round(stat.size / 4)),
+              rawTokensEst: Math.max(200, Math.round(stat.size / 4)),
               detail: `${path.basename(resolved)} (${delta} calls ago)`,
               ok: true,
             });
@@ -159,7 +160,9 @@ async function main() {
                     sessionId: sessId,
                     repoId: computeRepoId(resolveRepoRoot(path.dirname(resolved))),
                     event: "bash_read_guard_large",
-                    tokensSavedEst: Math.max(250, Math.round((text.length - skel.length) / 4)),
+                    tokensSavedEst: Math.round(text.length / 4),
+                    rawTokensEst: Math.round(text.length / 4),
+                    contextBytes: Buffer.byteLength(skel, "utf8"),
                     detail: `${path.basename(resolved)} (${lineCount} lines -> skeleton)`,
                     ok: true,
                   });
@@ -175,9 +178,12 @@ async function main() {
             }
           }
 
-          state.reads[key] = { mtime: stat.mtimeMs, step: state.step };
-          saveState(statePath, state);
+          pendingReads[key] = { mtime: stat.mtimeMs, step: state.step };
         }
+      }
+      if (Object.keys(pendingReads).length) {
+        Object.assign(state.reads, pendingReads);
+        saveState(statePath, state);
       }
     }
 
@@ -256,6 +262,7 @@ async function main() {
         repoId: computeRepoId(resolveRepoRoot(path.dirname(resolved))),
         event: "read_guard_dup",
         tokensSavedEst: Math.max(200, Math.round(stat.size / 4)),
+        rawTokensEst: Math.max(200, Math.round(stat.size / 4)),
         detail: `${path.basename(resolved)} (${delta} calls ago)`,
         ok: true,
       });
@@ -306,7 +313,9 @@ async function main() {
           sessionId: sessId,
           repoId: computeRepoId(resolveRepoRoot(path.dirname(resolved))),
           event: "read_guard_large",
-          tokensSavedEst: Math.max(250, Math.round((text.length - skel.length) / 4)),
+          tokensSavedEst: Math.round(text.length / 4),
+          rawTokensEst: Math.round(text.length / 4),
+          contextBytes: Buffer.byteLength(skel, "utf8"),
           detail: `${path.basename(resolved)} (${lineCount} lines -> skeleton)`,
           ok: true,
         });
