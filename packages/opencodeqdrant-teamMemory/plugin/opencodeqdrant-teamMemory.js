@@ -8,7 +8,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { buildFileSkeleton } from "../core/chunker.js";
-import { compressCommandOutput, extractBashReadTarget } from "../core/compressor.js";
+import { compressCommandOutput, bashReadGuardPaths } from "../core/compressor.js";
 import { expandUser, isPathAllowed, loadConfig } from "../core/config.js";
 import {
   buildCompactBrief,
@@ -21,7 +21,7 @@ import { recordEvent } from "../core/telemetry.js";
 const PLUGIN_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const BG_INDEX_SCRIPT = path.join(PLUGIN_DIR, "bin", "bg-index.mjs");
 
-const READ_WINDOW = 12;
+const READ_WINDOW = 48;
 const LARGE_LINE_THRESHOLD = 400;
 const MAX_READ_BYTES = 2 * 1024 * 1024;
 
@@ -45,6 +45,7 @@ function getSessionState(sessionKey) {
       largeWarned: new Set(),
       briefSent: false,
       recentHintTurns: [],
+      seenUsageIds: new Set(),
       totalSteps: 0,
       lastNudgeStep: 0,
     };
@@ -141,10 +142,15 @@ function handleBeforeTool(toolName, args, directory, sessionKey) {
   const st = getSessionState(sessionKey);
   st.totalSteps += 1;
 
+  // The MCP process is shared by sessions. Carry the ID on this call only.
+  if (/^qdrant[-_]teammemory_(get_repo_context|search_code|get_symbol|index_repo|search_memory|save_memory)$/.test(toolName)) {
+    return { modifiedArgs: { ...args, _teamMemorySessionId: sessionKey } };
+  }
+
   if (!cfg.hooks.readGuard) return null;
 
   const baseDir = directory || process.cwd();
-  let filePath = "";
+  let paths = [];
   let isBounded = false;
   let isBash = false;
 
@@ -152,99 +158,108 @@ function handleBeforeTool(toolName, args, directory, sessionKey) {
     const rawFile = String(args?.filePath || args?.file_path || args?.path || "").trim();
     if (!rawFile) return null;
     const expanded = expandUser(rawFile);
-    filePath = path.isAbsolute(expanded) ? expanded : path.resolve(baseDir, expanded);
+    paths = [path.isAbsolute(expanded) ? expanded : path.resolve(baseDir, expanded)];
     const offset = args?.offset;
     const limit = args?.limit;
-    isBounded = offset !== undefined && limit !== undefined && Number(limit) > 0;
+    isBounded =
+      offset !== undefined &&
+      limit !== undefined &&
+      Number(limit) > 0 &&
+      Number(limit) <= LARGE_LINE_THRESHOLD;
   } else if (/^(shell|bash)$/i.test(toolName) && cfg.hooks.bashReadGuard) {
     const cmd = String(args?.command || args?.cmd || "").trim();
-    const target = extractBashReadTarget(cmd, baseDir);
-    if (!target || target.bounded) return null;
-    filePath = target.filePath;
-    isBounded = false;
+    paths = bashReadGuardPaths(cmd, baseDir);
     isBash = true;
   } else {
     return null;
   }
 
-  let resolved;
-  let stat;
-  try {
-    resolved = fs.realpathSync(filePath);
-    stat = fs.statSync(resolved);
-    if (!stat.isFile()) return null;
-  } catch {
-    return null;
-  }
-
-  if (!isPathAllowed(resolved).allowed) return null;
-
+  if (!paths.length) return null;
   st.step += 1;
-  const sha1 = getFileSha1(resolved);
-
-  if (!isBounded && sha1) {
-    const repoId = computeRepoId(resolveRepoRoot(directory || path.dirname(resolved)));
-    const prev = st.reads.get(resolved);
-    if (prev && prev.sha1 === sha1 && st.step - prev.step <= READ_WINDOW) {
-      st.reads.delete(resolved);
-      recordEvent({
-        platform: "opencode",
-        sessionId: sessionKey,
-        repoId,
-        event: isBash ? "bash_read_guard_dup" : "read_guard_dup",
-        tokensSavedEst: Math.max(200, Math.round(stat.size / 4)),
-        detail: `${path.basename(resolved)} (unchanged since step ${prev.step})`,
-        ok: true,
-      });
-      throw new Error(
-        `Blocked duplicate unchanged read of ${path.basename(
-          resolved
-        )} (unchanged since step ${prev.step}). Reuse prior output, pass offset+limit, or call get_symbol (retrying is allowed).`
-      );
+  const pendingReads = new Map();
+  for (const filePath of paths) {
+    let resolved;
+    let stat;
+    try {
+      resolved = fs.realpathSync(filePath);
+      stat = fs.statSync(resolved);
+      if (!stat.isFile()) continue;
+    } catch {
+      continue;
     }
 
-    if (stat.size <= MAX_READ_BYTES) {
-      const raw = fs.readFileSync(resolved);
-      if (!raw.subarray(0, 8192).includes(0)) {
-        const text = raw.toString("utf8");
-        const lineCount = text.split(/\r?\n/).length;
-        if (lineCount > LARGE_LINE_THRESHOLD) {
-          const warnKey = `${resolved}:${sha1}`;
-          if (!st.largeWarned.has(warnKey)) {
-            st.largeWarned.add(warnKey);
-            if (st.largeWarned.size > 80) {
-              st.largeWarned = new Set([...st.largeWarned].slice(-60));
+    if (!isPathAllowed(resolved).allowed) continue;
+
+    const sha1 = getFileSha1(resolved);
+
+    if (!isBounded && sha1) {
+      const repoId = computeRepoId(resolveRepoRoot(directory || path.dirname(resolved)));
+      const prev = st.reads.get(resolved);
+      if (prev && prev.sha1 === sha1 && st.step - prev.step <= READ_WINDOW) {
+        st.reads.delete(resolved);
+        recordEvent({
+          platform: "opencode",
+          sessionId: sessionKey,
+          repoId,
+          event: isBash ? "bash_read_guard_dup" : "read_guard_dup",
+          tokensSavedEst: Math.max(200, Math.round(stat.size / 4)),
+          rawTokensEst: Math.max(200, Math.round(stat.size / 4)),
+          detail: `${path.basename(resolved)} (unchanged since step ${prev.step})`,
+          ok: true,
+        });
+        throw new Error(
+          `Blocked duplicate unchanged read of ${path.basename(
+            resolved
+          )} (unchanged since step ${prev.step}). Reuse prior output, pass offset+limit, or call get_symbol (retrying is allowed).`
+        );
+      }
+
+      if (stat.size <= MAX_READ_BYTES) {
+        const raw = fs.readFileSync(resolved);
+        if (!raw.subarray(0, 8192).includes(0)) {
+          const text = raw.toString("utf8");
+          const lineCount = text.split(/\r?\n/).length;
+          if (lineCount > LARGE_LINE_THRESHOLD) {
+            const warnKey = `${resolved}:${sha1}`;
+            if (!st.largeWarned.has(warnKey)) {
+              st.largeWarned.add(warnKey);
+              if (st.largeWarned.size > 80) {
+                st.largeWarned = new Set([...st.largeWarned].slice(-60));
+              }
+              let skel = buildFileSkeleton(path.basename(resolved), text);
+              if (skel.length > 1400 && skel.includes("## Symbols")) {
+                skel = skel.slice(skel.indexOf("## Symbols"), skel.indexOf("## Symbols") + 1400);
+              }
+              recordEvent({
+                platform: "opencode",
+                sessionId: sessionKey,
+                repoId,
+                event: isBash ? "bash_read_guard_large" : "read_guard_large",
+                tokensSavedEst: Math.round(text.length / 4),
+                rawTokensEst: Math.round(text.length / 4),
+                contextBytes: Buffer.byteLength(skel, "utf8"),
+                detail: `${path.basename(resolved)} (${lineCount} lines -> skeleton)`,
+                ok: true,
+              });
+              throw new Error(
+                `Large unbounded read (${lineCount} lines) of ${path.basename(
+                  resolved
+                )}. Use offset+limit or qdrant-teammemory get_symbol (retry once if full file is required):\n${skel}`
+              );
             }
-            let skel = buildFileSkeleton(path.basename(resolved), text);
-            if (skel.length > 1400 && skel.includes("## Symbols")) {
-              skel = skel.slice(skel.indexOf("## Symbols"), skel.indexOf("## Symbols") + 1400);
-            }
-            recordEvent({
-              platform: "opencode",
-              sessionId: sessionKey,
-              repoId,
-              event: isBash ? "bash_read_guard_large" : "read_guard_large",
-              tokensSavedEst: Math.max(250, Math.round((text.length - skel.length) / 4)),
-              detail: `${path.basename(resolved)} (${lineCount} lines -> skeleton)`,
-              ok: true,
-            });
-            throw new Error(
-              `Large unbounded read (${lineCount} lines) of ${path.basename(
-                resolved
-              )}. Use offset+limit or qdrant-teammemory get_symbol (retry once if full file is required):\n${skel}`
-            );
           }
         }
       }
-    }
 
-    st.reads.set(resolved, { step: st.step, sha1 });
-    if (st.reads.size > 80) {
-      const kept = [...st.reads.entries()]
-        .sort((a, b) => Number(a[1]?.step || 0) - Number(b[1]?.step || 0))
-        .slice(-60);
-      st.reads = new Map(kept);
+      pendingReads.set(resolved, { step: st.step, sha1 });
     }
+  }
+  for (const [key, value] of pendingReads) st.reads.set(key, value);
+  if (st.reads.size > 80) {
+    const kept = [...st.reads.entries()]
+      .sort((a, b) => Number(a[1]?.step || 0) - Number(b[1]?.step || 0))
+      .slice(-60);
+    st.reads = new Map(kept);
   }
 
   return null;
@@ -376,13 +391,15 @@ async function buildPromptReminders(sessionKey, directory, promptText) {
 
   if (directory && fs.existsSync(directory)) {
     if (cfg.hooks.sessionBrief && !st.briefSent) {
-      st.briefSent = true;
       try {
         const brief = await Promise.race([
           buildCompactBrief(directory, cfg, meta),
-          new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), 1500).unref()),
+          new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), 3000).unref()),
         ]);
-        if (brief?.text) reminders.push(brief.text);
+        if (brief?.text) {
+          st.briefSent = true;
+          reminders.push(brief.text);
+        }
       } catch {
         // fail open
       }
@@ -492,6 +509,44 @@ export default {
           directory || process.cwd(),
           output
         );
+      },
+      event: async ({ event }) => {
+        try {
+          if (event?.type === "session.compacted") {
+            const sid = String(event?.properties?.sessionID || directory || "opencode");
+            const st = getSessionState(sid);
+            st.reads.clear();
+            st.largeWarned.clear();
+            st.recentHintTurns = [];
+            return;
+          }
+          if (event?.type !== "message.updated") return;
+          const info = event?.properties?.info;
+          if (!info || info.role !== "assistant" || !info.time?.completed) return;
+          const inp = Number(info.tokens?.input || 0);
+          if (!(inp > 0) || !info.id) return;
+          const sid = String(info.sessionID || directory || "opencode");
+          const st = getSessionState(sid);
+          if (st.seenUsageIds.has(info.id)) return;
+          st.seenUsageIds.add(info.id);
+          if (st.seenUsageIds.size > 200) {
+            st.seenUsageIds = new Set([...st.seenUsageIds].slice(-120));
+          }
+          const repoId = directory ? computeRepoId(resolveRepoRoot(directory)) : "";
+          recordEvent({
+            platform: "opencode",
+            sessionId: sid,
+            repoId,
+            event: "session_usage",
+            tokensSavedEst: 0,
+            inputTokens: Math.round(inp),
+            cachedTokens: Math.max(0, Math.round(Number(info.tokens?.cache?.read || 0))),
+            detail: `msg ${String(info.id).slice(0, 12)}`,
+            ok: true,
+          });
+        } catch {
+          // fail open
+        }
       },
     };
   },
