@@ -390,7 +390,7 @@ function renderPanel() {
       '</div>' +
 
       '<div class="kpis">' +
-      '<div class="kpi"><div class="lbl">Est. Tokens Saved</div><div class="val" style="color:#86efac">'+fmtNum(sum.tokensSavedEst)+'</div><div class="hint">'+(sum.symbolSlices||0)+' symbol slices · '+(sum.hintsInjected||0)+' code hints</div></div>' +
+      '<div class="kpi"><div class="lbl">Est. Tokens Saved</div><div class="val" style="color:#86efac">'+fmtNum(sum.tokensSavedEst)+'</div><div class="hint">Net: '+fmtNum(sum.netTokensSavedEst ?? sum.tokensSavedEst)+' ('+fmtNum(sum.emittedContextTokensEst||0)+'t overhead'+(sum.netSavingsPct!=null ? ' · '+sum.netSavingsPct+'% net' : '')+')</div></div>' +
       '<div class="kpi"><div class="lbl">Guards &amp; Compressions</div><div class="val" style="color:#93c5fd">'+((sum.readBlocksDup||0)+(sum.readBlocksLarge||0)+(sum.rtkRewrites||0))+'</div><div class="hint">'+(sum.readBlocksLarge||0)+' large · '+(sum.readBlocksDup||0)+' dup · '+(sum.rtkRewrites||0)+' rtk</div></div>' +
       '<div class="kpi"><div class="lbl">Memories &amp; Searches</div><div class="val" style="color:#d8b4fe">'+((sum.memoriesSaved||0)+(sum.memoriesRecalled||0)+(sum.searches||0))+'</div><div class="hint">'+(sum.memoriesSaved||0)+' saved · '+(sum.memoriesRecalled||0)+' recalled · '+(sum.searches||0)+' code</div></div>' +
       '<div class="kpi"><div class="lbl">Avg Qdrant Latency</div><div class="val">'+(sum.avgLatencyMs||0)+' ms</div><div class="hint">'+(sum.totalEvents||0)+' events · '+(sum.filesIndexed||0)+' indexes</div></div>' +
