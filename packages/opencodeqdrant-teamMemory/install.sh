@@ -36,7 +36,7 @@ rm -rf "$SKILLS_DIR/qdrant-team-memory-handoff" "$SKILLS_DIR/qdrant-team-memory-
 cp -a "$TARGET_DIR/skills/handoff" "$SKILLS_DIR/qdrant-team-memory-handoff"
 cp -a "$TARGET_DIR/skills/configure" "$SKILLS_DIR/qdrant-team-memory-configure"
 
-# 3. Back up opencode.json and register local MCP server (OpenCode mcp.servers format)
+# 3. Back up opencode.json and register local MCP server (OpenCode flat mcp.<name> format)
 node -e '
 const fs = require("fs");
 const path = require("path");
@@ -53,9 +53,11 @@ if (fs.existsSync(jsonPath)) {
   cfg = JSON.parse(raw);
 }
 if (!cfg.mcp || typeof cfg.mcp !== "object") cfg.mcp = {};
-if ("qdrant-teammemory" in cfg.mcp) delete cfg.mcp["qdrant-teammemory"];
-if (!cfg.mcp.servers || typeof cfg.mcp.servers !== "object") cfg.mcp.servers = {};
-cfg.mcp.servers["qdrant-teammemory"] = {
+if (cfg.mcp.servers && typeof cfg.mcp.servers === "object" && "qdrant-teammemory" in cfg.mcp.servers) {
+  delete cfg.mcp.servers["qdrant-teammemory"];
+  if (Object.keys(cfg.mcp.servers).length === 0) delete cfg.mcp.servers;
+}
+cfg.mcp["qdrant-teammemory"] = {
   type: "local",
   command: [path.join(targetDir, "bin", "mcp-server.sh")],
 };
