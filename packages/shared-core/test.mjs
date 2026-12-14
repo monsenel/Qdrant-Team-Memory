@@ -8,6 +8,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { buildFileSkeleton, chunkFile, extractSymbolSlice } from "./chunker.js";
+import { compressCommandOutput, extractBashReadTarget } from "./compressor.js";
 import {
   addPolicyRule,
   isPathAllowed,
@@ -20,6 +21,8 @@ import { builtinEmbed } from "./embedder.js";
 import { createApiHandler } from "./http-api.js";
 import { deleteCollection, qdrantHealth, scrollPoints } from "./qdrant.js";
 import {
+  buildCompactBrief,
+  buildDeduplicatedHints,
   deleteMemory,
   getRepoContext,
   indexRepo,
@@ -510,8 +513,7 @@ test("codexqdrant-teamMemory hooks emit valid Codex hookSpecificOutput JSON", ()
 
     const ss = runHook("scripts/session_start.mjs", { cwd: ws, session_id: "s1" });
     assert.equal(ss.continue, true);
-    assert.equal(ss.hookSpecificOutput.hookEventName, "SessionStart");
-    assert.ok(ss.hookSpecificOutput.additionalContext.includes("[team-memory]"));
+    assert.equal(ss.hookSpecificOutput, undefined);
 
     const up = runHook("scripts/user_prompt_submit.mjs", {
       cwd: ws,
@@ -557,6 +559,116 @@ test("codexqdrant-teamMemory hooks emit valid Codex hookSpecificOutput JSON", ()
     });
     assert.equal(post.continue, true);
   } finally {
+    env.cleanup();
+  }
+});
+
+test("Codex logs emitted context bytes and limits briefs and repeated hints", async () => {
+  const env = withTempEnv();
+  const ws = path.join(env.tmp, "repo");
+  fs.mkdirSync(ws);
+  addPolicyRule(ws, false);
+  let memories = [];
+  let startLine = 2;
+  let unavailable = false;
+  const server = http.createServer((req, res) => {
+    req.resume();
+    if (unavailable) res.statusCode = 503;
+    let result = {};
+    if (req.url.endsWith("/exists")) result = { exists: true };
+    if (req.url.includes("/points/scroll")) result = { points: memories };
+    if (req.url.includes("/points/query")) {
+      result = {
+        points: [
+          { score: 0.99, payload: { file_path: "x".repeat(320), symbol_name: "skip" } },
+          { score: 0.91, payload: { file_path: "orders.ts", symbol_name: "submit", start_line: startLine } },
+          { score: 0.87, payload: { file_path: "orders.ts", symbol_name: "cancel" } },
+          { score: 0.3, payload: { file_path: "other.ts", symbol_name: "unrelated" } },
+        ],
+      };
+    }
+    res.end(JSON.stringify({ result }));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const session = path.basename(env.tmp);
+  const runHook = (name, extra = {}) => new Promise((resolve, reject) => {
+    const proc = spawn(process.execPath, [path.join(CODEX_DIR, "scripts", `${name}.mjs`)], {
+      env: { ...process.env, TMPDIR: env.tmp },
+      stdio: ["pipe", "pipe", "inherit"],
+    });
+    let output = "";
+    proc.stdout.setEncoding("utf8").on("data", (chunk) => { output += chunk; });
+    proc.on("error", reject);
+    proc.on("close", (code) => {
+      try {
+        assert.equal(code, 0);
+        resolve(JSON.parse(output).hookSpecificOutput?.additionalContext || "");
+      } catch (err) {
+        reject(err);
+      }
+    });
+    proc.stdin.end(JSON.stringify({ cwd: ws, session_id: session, ...extra }));
+  });
+
+  try {
+    const cfg = saveConfig({
+      qdrantUrl: `http://127.0.0.1:${server.address().port}`,
+      embedProvider: "builtin",
+      embedDim: 128,
+      hooks: { postEditIndex: false },
+    });
+    assert.equal(await runHook("session_start"), "");
+    memories = ["First", "Second", "Third"].map((word, index) => ({
+      id: index,
+      payload: {
+        kind: "decision",
+        content: `${word} ${"🧠".repeat(200)}`,
+        created_at: `2026-01-0${3 - index}`,
+      },
+    }));
+    const brief = await runHook("session_start");
+    assert.match(brief, /^\[team-memory\] repo=/);
+    assert.match(brief, /First/);
+    assert.match(brief, /Second/);
+    assert.doesNotMatch(brief, /Third|Recent commits|repo map/);
+    assert.ok(brief.length <= 400);
+
+    const prompt = { prompt: "Find the code for submitting orders" };
+    const hints = await runHook("user_prompt_submit", prompt);
+    assert.match(hints, /orders\.ts:L2/);
+    assert.match(hints, /cancel/);
+    assert.doesNotMatch(hints, /skip|unrelated/);
+    assert.ok(hints.length <= 320);
+    assert.equal(await runHook("user_prompt_submit", prompt), "");
+    assert.equal(await runHook("user_prompt_submit", { ...prompt, session_id: `${session}-other` }), hints);
+    startLine = 10;
+    const moved = await runHook("user_prompt_submit", prompt);
+    assert.match(moved, /orders\.ts:L10/);
+    assert.doesNotMatch(moved, /cancel/);
+    for (let i = 0; i < 5; i++) await runHook("user_prompt_submit", { prompt: "ok" });
+    assert.match(await runHook("user_prompt_submit", prompt), /cancel/);
+    const legacySession = `${session}-legacy`;
+    fs.writeFileSync(path.join(env.tmp, `codex-tm-prompt-${legacySession}.json`),
+      JSON.stringify({ turns: 24, nudged: false }));
+    const continuation = { prompt: "ok", session_id: legacySession };
+    assert.match(await runHook("user_prompt_submit", continuation), /Session reached 25 turns/);
+    assert.equal(await runHook("user_prompt_submit", continuation), "");
+    await getRepoContext(ws, cfg, { platform: "codex" });
+    await searchMemory({ repoPath: ws, query: "orders" }, cfg, { platform: "codex" });
+    unavailable = true;
+    assert.equal(await runHook("session_start"), "");
+    assert.equal(await runHook("user_prompt_submit", prompt), "");
+
+    const events = fs.readFileSync(path.join(env.cacheDir, "telemetry.jsonl"), "utf8")
+      .trim().split("\n").map(JSON.parse);
+    assert.equal(events.find((event) => event.event === "session_start").contextBytes, Buffer.byteLength(brief));
+    assert.equal(events.find((event) => event.event === "code_hints").contextBytes, Buffer.byteLength(hints));
+    assert.deepEqual(new Set(events.map((event) => event.event)),
+      new Set(["session_start", "code_hints", "handoff_nudge", "get_repo_context", "search_memory"]));
+    assert.ok(events.every((event) => event.tokensSavedEst === 0));
+    assert.ok(events.every((event) => !event.detail.includes("🧠")));
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
     env.cleanup();
   }
 });
@@ -751,6 +863,108 @@ test("telemetry engine aggregates sessions, savings, timeline, and HTTP /api/tel
     clearTelemetry();
   } finally {
     server.close();
+    env.cleanup();
+  }
+});
+
+test("compressor.js compacts noisy test/git/generic output, respects RTK_BYPASS=1, and parses bash reads", () => {
+  // 1. Test runner output collapses passing lines while preserving failures & summary
+  const passLines = Array.from({ length: 60 }, (_, i) => `\x1b[32m✓\x1b[0m test case ${i} passed in 2ms`);
+  const testRaw = [
+    ...passLines,
+    "FAIL src/auth.test.ts > verifies token",
+    "AssertionError: expected 401 to be 200",
+    "    at Object.<anonymous> (src/auth.test.ts:14:9)",
+    "",
+    "Tests: 1 failed, 60 passed, 61 total",
+  ].join("\n");
+  const testRes = compressCommandOutput("npx vitest run", testRaw);
+  assert.equal(testRes.compressed, true);
+  assert.ok(testRes.tokensSavedEst > 100);
+  assert.ok(testRes.text.includes("passing test lines collapsed"));
+  assert.ok(testRes.text.includes("AssertionError: expected 401 to be 200"));
+  assert.ok(testRes.text.includes("Tests: 1 failed, 60 passed"));
+  assert.ok(!testRes.text.includes("\x1b[32m"));
+
+  // 2. RTK_BYPASS=1 returns verbatim
+  const bypassed = compressCommandOutput("RTK_BYPASS=1 npx vitest run", testRaw);
+  assert.equal(bypassed.compressed, false);
+  assert.equal(bypassed.text, testRaw);
+
+  // 3. Git status strips hint clutter
+  const gitStatusRaw = [
+    "On branch main",
+    "Changes not staged for commit:",
+    '  (use "git add <file>..." to update what will be committed)',
+    '  (use "git restore <file>..." to discard changes)',
+    "\tmodified:   src/a.js",
+    "\tmodified:   src/b.js",
+    ...Array.from({ length: 20 }, (_, i) => `  (use "git add <file>..." to include in what will be committed) #${i}`).map((l) => l.replace(/ #\d+$/, "")),
+  ].join("\n");
+  const gitRes = compressCommandOutput("git status", gitStatusRaw);
+  assert.equal(gitRes.compressed, true);
+  assert.ok(gitRes.text.includes("modified:   src/a.js"));
+  assert.ok(!gitRes.text.includes('use "git add'));
+
+  // 4. Generic hard cap preserves head + tail
+  const hugeLog = Array.from({ length: 400 }, (_, i) => `line-${i}: ${"x".repeat(40)}`).join("\n");
+  const capped = compressCommandOutput("node script.js 2>&1 | tee out.log", hugeLog);
+  assert.equal(capped.compressed, true);
+  assert.ok(capped.text.length <= 8200);
+  assert.ok(capped.text.includes("line-0:"));
+  assert.ok(capped.text.includes("line-399:"));
+  assert.ok(capped.text.includes("RTK_BYPASS=1"));
+
+  // 5. extractBashReadTarget parses bounded vs unbounded safely
+  const ws = "/tmp/demo-ws";
+  assert.deepEqual(extractBashReadTarget("cat src/big.ts", ws), {
+    filePath: "/tmp/demo-ws/src/big.ts",
+    bounded: false,
+    kind: "cat",
+  });
+  assert.deepEqual(extractBashReadTarget("cd sub && nl -ba app.py", ws), {
+    filePath: "/tmp/demo-ws/sub/app.py",
+    bounded: false,
+    kind: "nl",
+  });
+  assert.equal(extractBashReadTarget("head -40 src/big.ts", ws)?.bounded, true);
+  assert.equal(extractBashReadTarget("head -n 300 src/big.ts", ws)?.bounded, false);
+  assert.equal(extractBashReadTarget("sed -n '1,80p' src/big.ts", ws)?.bounded, true);
+  assert.equal(extractBashReadTarget("sed -n '1,300p' src/big.ts", ws)?.bounded, false);
+  assert.equal(extractBashReadTarget("sed -i 's/a/b/' src/big.ts", ws), null);
+  assert.equal(extractBashReadTarget("cat src/big.ts | grep foo", ws), null);
+  assert.equal(extractBashReadTarget("cat src/big.ts > out.txt", ws), null);
+});
+
+test("compact brief, deduplicated code hints, and new telemetry event mappings", async () => {
+  const env = withTempEnv();
+  try {
+    const repo = path.join(env.tmp, "compact-repo");
+    fs.mkdirSync(repo, { recursive: true });
+    fs.writeFileSync(path.join(repo, "app.ts"), "export function alpha() { return 1; }\n", "utf8");
+    addPolicyRule(repo, false);
+
+    const cfg = saveConfig({ qdrantUrl: "http://127.0.0.1:1", embedProvider: "builtin", embedDim: 64 });
+    assert.equal(cfg.hooks.bashReadGuard, true);
+    assert.equal(cfg.hooks.handoffNudge, true);
+    assert.equal(cfg.handoffNudgeSteps, 120);
+
+    const brief = await buildCompactBrief(repo, cfg, { platform: "dsh", sessionId: "s-brief", autoIndex: false });
+    assert.ok(brief.text.length > 0 && brief.text.length <= 400);
+    assert.ok(brief.text.includes("[team-memory] repo="));
+
+    const skipTrivial = await buildDeduplicatedHints(repo, "ok", [], cfg);
+    assert.equal(skipTrivial.text, "");
+
+    recordEvent({ platform: "dsh", sessionId: "s-new", event: "rtk_compress", tokensSavedEst: 500 });
+    recordEvent({ platform: "dsh", sessionId: "s-new", event: "bash_read_guard_large", tokensSavedEst: 700 });
+    recordEvent({ platform: "dsh", sessionId: "s-new", event: "bash_read_guard_dup", tokensSavedEst: 300 });
+    const tel = readTelemetry({ sessionId: "dsh:s-new" });
+    assert.equal(tel.summary.rtkRewrites, 1);
+    assert.equal(tel.summary.readBlocksLarge, 1);
+    assert.equal(tel.summary.readBlocksDup, 1);
+    assert.equal(tel.summary.tokensSavedEst, 1500);
+  } finally {
     env.cleanup();
   }
 });

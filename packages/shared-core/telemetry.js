@@ -68,6 +68,7 @@ export function recordEvent({
   event = "op",
   latencyMs = 0,
   tokensSavedEst = 0,
+  contextBytes,
   detail = "",
   ok = true,
 } = {}) {
@@ -83,6 +84,7 @@ export function recordEvent({
       event: String(event || "op"),
       latencyMs: Math.max(0, Math.round(Number(latencyMs) || 0)),
       tokensSavedEst: Math.max(0, Math.round(Number(tokensSavedEst) || 0)),
+      ...(Number.isSafeInteger(contextBytes) && contextBytes >= 0 ? { contextBytes } : {}),
       detail: String(detail || "").slice(0, 260),
       ok: ok !== false,
     };
@@ -130,8 +132,10 @@ function readAllEvents() {
 function categoryForEvent(ev) {
   switch (ev) {
     case "read_guard_large":
+    case "bash_read_guard_large":
       return "guard_large";
     case "read_guard_dup":
+    case "bash_read_guard_dup":
       return "guard_dup";
     case "get_symbol":
     case "search_code":
@@ -140,8 +144,10 @@ function categoryForEvent(ev) {
     case "session_start":
     case "get_repo_context":
     case "search_memory":
+    case "handoff_nudge":
       return "hints";
     case "rtk_rewrite":
+    case "rtk_compress":
       return "rtk";
     default:
       return "other";
@@ -196,9 +202,23 @@ function buildTimelineBuckets(events, numBuckets = 12) {
     const b = buckets[Math.max(0, bIdx)];
     b.events += 1;
     b.tokensSaved += Number(ev.tokensSavedEst || 0);
-    if (ev.event.startsWith("read_guard") || ev.event === "rtk_rewrite") b.guards += 1;
-    else if (ev.event === "search_code" || ev.event === "code_hints" || ev.event === "get_symbol") b.searches += 1;
-    else if (ev.event.includes("memory") || ev.event === "session_start" || ev.event === "get_repo_context") b.memory += 1;
+    if (
+      ev.event.startsWith("read_guard") ||
+      ev.event.startsWith("bash_read_guard") ||
+      ev.event === "rtk_rewrite" ||
+      ev.event === "rtk_compress"
+    ) {
+      b.guards += 1;
+    } else if (ev.event === "search_code" || ev.event === "code_hints" || ev.event === "get_symbol") {
+      b.searches += 1;
+    } else if (
+      ev.event.includes("memory") ||
+      ev.event === "session_start" ||
+      ev.event === "get_repo_context" ||
+      ev.event === "handoff_nudge"
+    ) {
+      b.memory += 1;
+    }
   });
 
   return buckets;
@@ -241,8 +261,15 @@ export function readTelemetry({ sessionId = "", limit = 300 } = {}) {
     }
     s.eventCount += 1;
     s.tokensSavedEst += Number(ev.tokensSavedEst || 0);
-    if (ev.event === "read_guard_large" || ev.event === "read_guard_dup") s.readBlocks += 1;
-    if (ev.event === "rtk_rewrite") s.rtkRewrites += 1;
+    if (
+      ev.event === "read_guard_large" ||
+      ev.event === "read_guard_dup" ||
+      ev.event === "bash_read_guard_large" ||
+      ev.event === "bash_read_guard_dup"
+    ) {
+      s.readBlocks += 1;
+    }
+    if (ev.event === "rtk_rewrite" || ev.event === "rtk_compress") s.rtkRewrites += 1;
     if (ev.event === "code_hints") s.hintsInjected += 1;
     if (ev.event === "save_memory" || ev.event === "search_memory") s.memoryOps += 1;
     if (ev.event === "search_code" || ev.event === "get_symbol") s.searchOps += 1;
@@ -319,12 +346,15 @@ export function readTelemetry({ sessionId = "", limit = 300 } = {}) {
 
     switch (ev.event) {
       case "read_guard_dup":
+      case "bash_read_guard_dup":
         summary.readBlocksDup += 1;
         break;
       case "read_guard_large":
+      case "bash_read_guard_large":
         summary.readBlocksLarge += 1;
         break;
       case "rtk_rewrite":
+      case "rtk_compress":
         summary.rtkRewrites += 1;
         break;
       case "code_hints":
