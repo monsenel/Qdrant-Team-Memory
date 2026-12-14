@@ -49,7 +49,7 @@ async function probeOllama(cfg) {
   }
   try {
     const resp = await fetch(`${cfg.ollamaUrl.replace(/\/+$/, "")}/api/tags`, {
-      signal: AbortSignal.timeout(3000),
+      signal: cfg.retrievalSignal ?? AbortSignal.timeout(3000),
     });
     if (!resp.ok) {
       _ollamaCache = { key, ok: false, checkedAt: now, detail: `HTTP ${resp.status}` };
@@ -67,6 +67,7 @@ async function probeOllama(cfg) {
     };
     return _ollamaCache;
   } catch (err) {
+    if (cfg.retrievalSignal?.aborted) throw err;
     _ollamaCache = {
       key,
       ok: false,
@@ -87,7 +88,7 @@ async function embedViaOllama(texts, cfg) {
       input: texts,
       options: { num_ctx: 4096 },
     }),
-    signal: AbortSignal.timeout(45_000),
+    signal: cfg.retrievalSignal ?? AbortSignal.timeout(45_000),
   });
   if (!resp.ok) {
     const detail = await resp.text().catch(() => "");
@@ -113,7 +114,7 @@ async function embedViaOpenAI(texts, cfg) {
       model: cfg.openaiModel,
       input: texts,
     }),
-    signal: AbortSignal.timeout(45_000),
+    signal: cfg.retrievalSignal ?? AbortSignal.timeout(45_000),
   });
   if (!resp.ok) {
     const detail = await resp.text().catch(() => "");

@@ -4,6 +4,7 @@ import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 
+import { readHostUsage } from "./host-usage.js";
 import { getCacheDir } from "./config.js";
 
 const require = createRequire(import.meta.url);
@@ -151,6 +152,7 @@ function categoryForEvent(ev) {
     case "search_code":
       return "symbol_slice";
     case "code_hints":
+    case "memory_hints":
     case "session_start":
     case "get_repo_context":
     case "search_memory":
@@ -331,7 +333,7 @@ function buildTimelineBuckets(events, numBuckets = 12) {
       ev.event === "rtk_compress"
     ) {
       b.guards += 1;
-    } else if (ev.event === "search_code" || ev.event === "code_hints" || ev.event === "get_symbol") {
+    } else if (ev.event === "search_code" || ev.event === "auto_search_code" || ev.event === "code_hints" || ev.event === "get_symbol") {
       b.searches += 1;
     } else if (
       ev.event.includes("memory") ||
@@ -346,7 +348,7 @@ function buildTimelineBuckets(events, numBuckets = 12) {
   return buckets;
 }
 
-export function readTelemetry({ sessionId = "", limit = 300 } = {}) {
+export function readTelemetry({ sessionId = "", platform = "", limit = 300 } = {}) {
   const all = readAllEvents();
   // Large guards historically logged savings after subtracting the skeleton.
   // Restore gross avoided input before the shared context deduction.
@@ -426,18 +428,13 @@ export function readTelemetry({ sessionId = "", limit = 300 } = {}) {
       openCodeIdsNeedingUsage.push(s.sessionId);
     }
   }
-  if (openCodeIdsNeedingUsage.length) {
-    const usageById = loadOpenCodeSessionUsage(openCodeIdsNeedingUsage);
-    for (const s of sessMap.values()) {
-      if (s.platform === "opencode" && s.inputTokens === 0) {
-        const usage = usageById.get(s.sessionId);
-        if (usage && usage.inputTokens > 0) {
-          s._dbInputTokens = usage.inputTokens;
-          s._dbCachedTokens = usage.cachedTokens;
-          s.inputTokens = usage.inputTokens;
-          s.cachedTokens = usage.cachedTokens;
-        }
-      }
+  const openCodeUsage = loadOpenCodeSessionUsage(openCodeIdsNeedingUsage);
+  for (const s of sessMap.values()) {
+    if (s.inputTokens > 0) continue;
+    const usage = s.platform === "opencode" ? openCodeUsage.get(s.sessionId) : readHostUsage(s);
+    if (usage?.inputTokens > 0) {
+      s._dbInputTokens = s.inputTokens = usage.inputTokens;
+      s._dbCachedTokens = s.cachedTokens = usage.cachedTokens;
     }
   }
 
@@ -464,9 +461,20 @@ export function readTelemetry({ sessionId = "", limit = 300 } = {}) {
     .sort((a, b) => String(b.lastEventAt).localeCompare(String(a.lastEventAt)));
 
   const filterKey = String(sessionId || "").trim();
-  const scoped = filterKey
-    ? all.filter((e) => e.sessionId === filterKey || `${e.platform}:${e.sessionId}` === filterKey)
-    : all;
+  const scoped = all.filter(e => (!platform || (e.platform || "unknown") === platform) &&
+    (!filterKey || e.sessionId === filterKey || (e.platform || "unknown") + ":" + (e.sessionId || "default") === filterKey));
+
+  const groups = new Map();
+  for (const s of sessions) {
+    if (!groups.has(s.platform)) groups.set(s.platform, { platform: s.platform, gross: 0, bytes: 0, count: 0 });
+    const group = groups.get(s.platform);
+    group.gross += s.tokensSavedEst;
+    group.bytes += s.contextBytes;
+    if (s.netTokensSavedEst !== 0) group.count++;
+  }
+  const platforms = [...groups.values()].map(g => ({
+    platform: g.platform, sessionCount: g.count, netTokensSavedEst: g.gross - Math.round(g.bytes / 4),
+  })).filter(g => g.sessionCount || g.netTokensSavedEst).sort((a,b) => a.platform.localeCompare(b.platform));
 
   const summary = {
     totalEvents: scoped.length,
@@ -481,6 +489,9 @@ export function readTelemetry({ sessionId = "", limit = 300 } = {}) {
     rtkRewrites: 0,
     hintsInjected: 0,
     symbolSlices: 0,
+    autoMemorySearches: 0,
+    autoCodeSearches: 0,
+    memoryHints: 0,
     searches: 0,
     memoriesSaved: 0,
     memoriesRecalled: 0,
@@ -532,6 +543,15 @@ export function readTelemetry({ sessionId = "", limit = 300 } = {}) {
       case "rtk_compress":
         summary.rtkRewrites += 1;
         break;
+      case "auto_search_code":
+        summary.autoCodeSearches += 1;
+        break;
+      case "auto_search_memory":
+        summary.autoMemorySearches += 1;
+        break;
+      case "memory_hints":
+        summary.memoryHints += 1;
+        break;
       case "code_hints":
         summary.hintsInjected += 1;
         break;
@@ -575,15 +595,27 @@ export function readTelemetry({ sessionId = "", limit = 300 } = {}) {
 
   // Never divide savings from multiple sessions by a subset of their host input.
   summary.missingUsageSessions = 0;
+  summary.coveredSessions = 0;
+  let coveredGross = 0, coveredBytes = 0;
   for (const key of scopedKeys) {
     const s = sessMap.get(key);
-    if (!s?.inputTokens) summary.missingUsageSessions += 1;
+    if (s.inputTokens) {
+      summary.coveredSessions++;
+      coveredGross += s.tokensSavedEst;
+      coveredBytes += s.contextBytes;
+    } else if (s.tokensSavedEst || s.contextBytes) {
+      summary.missingUsageSessions++;
+    }
     if (s && s._dbInputTokens > 0) {
       summary.inputTokens += s._dbInputTokens;
       summary.cachedTokens += s._dbCachedTokens;
     }
   }
 
+  const covered = computeNetTokenMetrics({ inputTokens: summary.inputTokens, tokensSavedEst: coveredGross, contextBytes: coveredBytes });
+  summary.coveredNetSavingsPct = covered.netSavingsPct;
+  summary.coveredNetTokensSavedEst = covered.netTokensSavedEst;
+  summary.coveredBaselineTokensEst = covered.inputBaselineTokensEst;
   summary.avgLatencyMs = latCnt ? Math.round(latSum / latCnt) : 0;
   Object.assign(summary, savingsMeta(summary.tokensSavedEst), computeNetTokenMetrics(summary));
 
@@ -626,13 +658,13 @@ export function readTelemetry({ sessionId = "", limit = 300 } = {}) {
       contextBytes: lifetimeContextBytes,
       inputTokens: lifetimeInputTokens,
       cachedTokens: lifetimeCachedTokens,
-      missingUsageSessions: sessions.filter((s) => !s.inputTokens).length,
+      missingUsageSessions: sessions.filter((s) => !s.inputTokens && (s.tokensSavedEst || s.contextBytes)).length,
     }),
     byPlatform,
   };
 
   const currentSession = filterKey
-    ? sessions.find((s) => s.key === filterKey || s.sessionId === filterKey) || null
+    ? sessions.find((s) => scopedKeys.has(s.key)) || null
     : null;
 
   const savingsBreakdown = [
@@ -659,6 +691,7 @@ export function readTelemetry({ sessionId = "", limit = 300 } = {}) {
   const recentEvents = [...scoped].reverse().slice(0, Math.max(1, Math.min(Number(limit) || 300, 500)));
 
   return {
+    platforms,
     sessions,
     currentSession,
     lifetime,

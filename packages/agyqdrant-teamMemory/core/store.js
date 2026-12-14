@@ -31,7 +31,7 @@ const MAX_CTX_REPO_MAP_CHARS = 1600;
 const MAX_BRIEF_CHARS = 1800;
 const COMPACT_BRIEF_CHARS = 400;
 const COMPACT_HINT_CHARS = 320;
-const TRIVIAL_PROMPT_RE =
+export const TRIVIAL_PROMPT_RE =
   /^(yes|no|ok|okay|go|do it|continue|proceed|thanks|thank you|lgtm|looks good|sure)[\s!?.]*$/i;
 const bgIndexQueued = new Set();
 const IGNORE_DIRS = new Set([
@@ -649,8 +649,8 @@ export async function searchCode(repoPath, query, topK = 5, cfg = loadConfig(), 
   const limit = Math.max(1, Math.min(Number(topK) || 5, 15));
   const candidateLimit = Math.min(30, limit * 3);
   try {
-    await ensureCodeCollection(cfg);
-    const [vec] = await embedBatch([query], cfg);
+    if (!meta.queryVector) await ensureCodeCollection(cfg);
+    const vec = meta.queryVector ?? (await embedBatch([query], cfg))[0];
     const hits = await searchPoints(
       cfg,
       cfg.codeCollection,
@@ -874,8 +874,8 @@ export async function searchMemory(
   }
 
   try {
-    await ensureMemoryCollection(cfg);
-    const [vec] = await embedBatch([query], cfg);
+    if (!meta.queryVector) await ensureMemoryCollection(cfg);
+    const vec = meta.queryVector ?? (await embedBatch([query], cfg))[0];
     const hits = await searchPoints(cfg, cfg.memoryCollection, vec, { must }, limit);
     const results = hits.map((h) => {
       const p = h.payload || {};
@@ -888,7 +888,7 @@ export async function searchMemory(
         score: Math.round(Number(h.score || 0) * 10000) / 10000,
       };
     });
-    recordEvent({
+    if (!meta.skipEvent) recordEvent({
       ...meta,
       repoId,
       event: "search_memory",
@@ -899,7 +899,7 @@ export async function searchMemory(
     });
     return { results };
   } catch (err) {
-    recordEvent({
+    if (!meta.skipEvent) recordEvent({
       ...meta,
       repoId,
       event: "search_memory",

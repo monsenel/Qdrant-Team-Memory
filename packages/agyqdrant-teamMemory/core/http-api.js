@@ -165,7 +165,7 @@ export function createApiHandler(options = {}) {
       if (routePath === "/telemetry" && method === "GET") {
         const sid = parsed.searchParams.get("session_id") || "";
         const lim = parsePositiveIntParam(parsed.searchParams.get("limit"), 300, 500);
-        return sendJson(res, 200, readTelemetry({ sessionId: sid, limit: lim }));
+        return sendJson(res, 200, readTelemetry({ sessionId: sid, platform: parsed.searchParams.get("platform") || "", limit: lim }));
       }
 
       if (routePath === "/telemetry/clear" && method === "POST") {

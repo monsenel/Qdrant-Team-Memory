@@ -18,6 +18,7 @@ export const DEFAULT_CONFIG = {
   embedDim: 1024,
   configUiPort: 8769,
   handoffNudgeSteps: 120,
+  opencodeRetrieval: { memories: true, searches: true, briefChars: 400, memoryChars: 400, hintChars: 320, timeoutMs: 1500 },
   hooks: {
     sessionBrief: true,
     codeHints: true,
@@ -105,6 +106,17 @@ export function normalizeConfig(raw = {}) {
   for (const key of Object.keys(DEFAULT_CONFIG.hooks)) {
     hooks[key] = Boolean(hooks[key]);
   }
+  const retrieval = raw.opencodeRetrieval || {};
+  const opencodeRetrieval = { ...DEFAULT_CONFIG.opencodeRetrieval };
+  for (const key of ["memories", "searches"]) {
+    if (typeof retrieval[key] === "boolean") opencodeRetrieval[key] = retrieval[key];
+  }
+  for (const key of ["briefChars", "memoryChars", "hintChars", "timeoutMs"]) {
+    const value = retrieval[key];
+    if (Number.isInteger(value) && value >= 50 && value <= (key === "timeoutMs" ? 5000 : 2000)) {
+      opencodeRetrieval[key] = value;
+    }
+  }
   const embedDim = Number(raw.embedDim);
   const configUiPort = Number(raw.configUiPort);
   const handoffNudgeSteps = Number(raw.handoffNudgeSteps);
@@ -143,6 +155,7 @@ export function normalizeConfig(raw = {}) {
       Number.isFinite(handoffNudgeSteps) && handoffNudgeSteps >= 40 && handoffNudgeSteps <= 1000
         ? Math.trunc(handoffNudgeSteps)
         : DEFAULT_CONFIG.handoffNudgeSteps,
+    opencodeRetrieval,
     hooks,
   };
 }
@@ -152,6 +165,7 @@ export function saveConfig(partial = {}) {
   const merged = {
     ...current,
     ...partial,
+    opencodeRetrieval: { ...current.opencodeRetrieval, ...partial.opencodeRetrieval },
     hooks: {
       ...current.hooks,
       ...(partial.hooks && typeof partial.hooks === "object" ? partial.hooks : {}),

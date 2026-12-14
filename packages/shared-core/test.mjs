@@ -889,6 +889,10 @@ test("telemetry engine aggregates sessions, savings, timeline, and HTTP /api/tel
     assert.ok(telAll.savingsBreakdown.some((b) => b.key === "symbol_slice" && b.tokens === 500));
     assert.ok(telAll.savingsBreakdown.some((b) => b.key === "hints" && b.tokens === 300));
 
+    const platformReport = await (await fetch(base + "/api/telemetry?platform=codex")).json();
+    assert.equal(platformReport.summary.tokensSavedEst, 350);
+    assert.ok(platformReport.recentEvents.every(e => e.platform === "codex"));
+    assert.equal(platformReport.timeline.reduce((n, b) => n + b.events, 0), 1);
     const telSess1 = await (await fetch(`${base}/api/telemetry?session_id=dsh:sess-1`)).json();
     assert.equal(telSess1.summary.tokensSavedEst, 1700);
     assert.equal(telSess1.lifetime.tokensSavedEst, 2350);
@@ -1413,9 +1417,71 @@ test("telemetry tracks emitted context overhead, inputTokens, cachedTokens, and 
     assert.equal(mixed.summary.netSavingsPct, null);
     assert.equal(mixed.lifetime.netSavingsPct, null);
     assert.equal(mixed.summary.interceptedSavingsPct, 30);
-    assert.match(dashboard(mixed), /Host input missing for 1 session.*30[.]0%/);
+    assert.match(dashboard(mixed), /1 of 2 sessions.*10[.]0%.*30[.]0%.*Host input missing for 1 session/);
     assert.equal(readTelemetry({sessionId: "opencode:one"}).summary.netSavingsPct, 10);
   } finally {
+    env.cleanup();
+  }
+});
+
+test("platform reports recover local usage, suppress empty groups and keep uncovered savings separate", () => {
+  const env = withTempEnv();
+  const previous = { HOME: process.env.HOME, CODEX_HOME: process.env.CODEX_HOME, QDRANT_TM_DISABLE_HOST_DB: process.env.QDRANT_TM_DISABLE_HOST_DB };
+  try {
+    process.env.HOME = env.tmp;
+    process.env.CODEX_HOME = path.join(env.tmp, ".codex");
+    delete process.env.QDRANT_TM_DISABLE_HOST_DB;
+    const id = "12345678-1234-4123-8123-123456789abc";
+    const codex = path.join(process.env.CODEX_HOME, "archived_sessions");
+    const agy = path.join(env.tmp, ".gemini/antigravity/brain", id, ".system_generated/logs");
+    for (const dir of [codex, agy]) fs.mkdirSync(dir, { recursive: true });
+    const log = path.join(codex, "rollout-test-" + id + ".jsonl");
+    const usage = (input_tokens, cached_input_tokens) => JSON.stringify({ type: "event_msg", payload: {
+      type: "token_count", info: { total_token_usage: { input_tokens, cached_input_tokens } },
+    } });
+    fs.writeFileSync(log, [usage(20, 10), usage(1200, 300), '{"incomplete":'].join("\n"));
+    const step = (step_index, input_tokens, cache_read_tokens) => JSON.stringify({ step_index, input_tokens, cache_read_tokens });
+    fs.writeFileSync(path.join(agy, "transcript.jsonl"), [step(1, 100, 0), step(1, 200, 0), step(2, 200, 1500)].join("\n"));
+    for (const platform of ["codex", "antigravity"]) {
+      recordEvent({ platform, sessionId: id, event: "rtk_compress", rawTokensEst: 200, tokensSavedEst: 100 });
+    }
+    recordEvent({ platform: "codex", sessionId: "mcp", event: "search_code" });
+    recordEvent({ platform: "unknown", sessionId: "default", event: "index_repo" });
+    const cod = readTelemetry({ platform: "codex" });
+    assert.equal(cod.summary.totalEvents, 2);
+    assert.equal(cod.summary.inputTokens, 900);
+    assert.equal(cod.summary.netSavingsPct, 10);
+    assert.deepEqual(cod.platforms.map(p => p.platform), ["antigravity", "codex"]);
+    assert.equal(cod.platforms[1].sessionCount, 1);
+    const ant = readTelemetry({ platform: "antigravity", sessionId: id });
+    assert.equal(ant.summary.inputTokens, 400);
+    assert.equal(ant.summary.cachedTokens, 1500);
+    assert.equal(ant.summary.netSavingsPct, 20);
+    assert.equal(ant.currentSession.platform, "antigravity");
+    assert.equal(readTelemetry({ platform: "codex", sessionId: "antigravity:" + id }).summary.totalEvents, 0);
+    recordEvent({ platform: "codex", sessionId: "uncovered", event: "code_hints", contextBytes: 40 });
+    const partial = readTelemetry({ platform: "codex" });
+    assert.equal(partial.summary.netTokensSavedEst, 90);
+    assert.equal(partial.summary.netSavingsPct, null);
+    assert.equal(partial.summary.coveredNetSavingsPct, 10);
+    assert.equal(partial.summary.missingUsageSessions, 1);
+    assert.equal(partial.platforms[1].netTokensSavedEst, 90);
+    const script = renderConfigUiHtml().split("<script>")[1].split("</script>")[0];
+    const panel = {};
+    new Function("document", "tel", script.slice(0, script.lastIndexOf("toggleAuto();")) +
+      "state.overview={};state.telemetry=tel;state.selectedPlatform='codex';renderPanel();")({ getElementById: () => panel }, partial);
+    const nav = panel.innerHTML.split('class="savings-hero"')[0];
+    assert.match(nav, /Platform total/);
+    assert.match(nav, /codex:uncovered/);
+    assert.doesNotMatch(nav, /codex:mcp|unknown|antigravity:|>0 net/);
+    assert.match(panel.innerHTML, /1 of 2 sessions.*10[.]0%/);
+    process.env.QDRANT_TM_DISABLE_HOST_DB = "1";
+    assert.equal(readTelemetry().summary.inputTokens, 0);
+  } finally {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value == null) delete process.env[key];
+      else process.env[key] = value;
+    }
     env.cleanup();
   }
 });

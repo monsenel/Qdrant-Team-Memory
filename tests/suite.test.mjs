@@ -139,6 +139,20 @@ function startMockQdrant() {
       return reply(200, { result: { status: "completed" } });
     }
 
+    if (url.pathname.endsWith("/points/query") && method === "POST") {
+      const memory = url.pathname.includes("/team_memories/");
+      if (memory && qdrant.delayMemory) await new Promise(resolve => setTimeout(resolve, 1100));
+      const points = memory ? [
+        { id: "abc12345", score: 0.92, payload: { kind: "decision", content: "UTC expiry " + "example ".repeat(40) } },
+        { id: "abc22345", score: 0.08, payload: { kind: "decision", content: "discarded" } },
+      ] : [
+        { score: 0.99, payload: { file_path: "excluded/secret.js", symbol_name: "excluded" } },
+        { score: 0.88, payload: { file_path: "auth.js", symbol_name: "expireSession", start_line: 12, end_line: 16 } },
+        { score: 0.09, payload: { file_path: "weak.js", symbol_name: "weakMatch" } },
+      ];
+      return reply(200, { result: { points } });
+    }
+
     const scrollMatch = url.pathname.match(/^\/collections\/([^/]+)\/points\/scroll$/);
     if (scrollMatch && method === "POST") {
       const col = collections.get(decodeURIComponent(scrollMatch[1]));
@@ -982,6 +996,91 @@ describe("Hooks, Telemetry, MCP & DSH Plugin", () => {
     });
     assert.equal(lsp.status, 0);
     assert.ok(lsp.stdout.startsWith("Content-Length:"));
+  });
+
+  it("retrieves relevant OpenCode context without counting MCP calls or repeating context", async () => {
+    const { default: plugin } = await import(path.join(OPENCODE_ROOT, "plugin/opencodeqdrant-teamMemory.js"));
+    const { explorationQuery } = await import(path.join(OPENCODE_ROOT, "core/retrieval.js"));
+    const dir = path.join(TMP, "oc-context");
+    fs.mkdirSync(dir);
+    addPolicyRule(dir);
+    addPolicyRule(path.join(dir, "excluded"), true);
+    const cfg = loadConfig();
+    const api = await plugin.server({ directory: dir });
+    const prompt = async (id, text) => {
+      const output = { parts: [{ type: "text", text }] };
+      await api["chat.message"]({ sessionID: id }, output);
+      return output.parts.slice(1).map(p => p.text).join("\n");
+    };
+    const query = "Find the handler that expires a session";
+    try {
+      saveConfig({ hooks: { postEditIndex: false, codeHints: true, sessionBrief: true },
+        opencodeRetrieval: { briefChars: 140, hintChars: 110, memoryChars: 160 } });
+      assert.equal(explorationQuery("shell", { command: "cd . && rg -n expireSession" }, dir), "expireSession");
+      assert.equal(explorationQuery("shell", { command: "find . -name '*expireSession*'" }, dir), "expireSession");
+      for (const command of ["cd excluded && rg expireSession", "grep -r expireSession excluded", "cat token.txt", "rg name | sort",
+        "RTK_BYPASS=1 grep -rn expireSession .", "rg 'abc.*xyz'", "grep private /tmp/file"]) {
+        assert.equal(explorationQuery("shell", { command }, dir), "");
+      }
+      const id = "oc-auto";
+      const text = await prompt(id, query);
+      assert.match(text, /auth.js:L12-16 \(expireSession\)/);
+      assert.match(text, /UTC expiry/);
+      assert.doesNotMatch(text, /excluded|weakMatch|discarded|none recorded/);
+      const blocks = [...text.matchAll(/<system-reminder>\n([\s\S]*?)\n<\/system-reminder>/g)];
+      assert.equal(blocks.length, 3);
+      assert.ok(blocks[0][1].length <= 140 && blocks[1][1].length <= 160 && blocks[2][1].length <= 110);
+      assert.equal(await prompt(id, query), "");
+      assert.equal(await prompt(id, "continue"), "");
+      const { summary, recentEvents } = readTelemetry({ sessionId: id });
+      assert.equal(summary.autoMemorySearches, 1);
+      assert.equal(summary.autoCodeSearches, 1);
+      assert.equal(summary.memoryHints, 1);
+      assert.equal(summary.hintsInjected, 1);
+      assert.equal(summary.searches, 0);
+      assert.equal(summary.tokensSavedEst, 0);
+      assert.equal(summary.contextBytes, blocks.reduce((n, b) => n + Buffer.byteLength(b[0]), 0));
+      assert.ok(!recentEvents.some(e => e.event === "search_memory" || e.detail.includes(query)));
+      await api.event({ event: { type: "session.compacted", properties: { sessionID: id } } });
+      assert.match(await prompt(id, query), /UTC expiry/);
+
+      const input = { tool: "bash", sessionID: "oc-prefetch", args: { command: "rg expireSession" } };
+      const run = async () => {
+        const out = { output: "original matches" };
+        await api["tool.execute.before"](input, { args: input.args });
+        await api["tool.execute.after"](input, out);
+        return out.output;
+      };
+      assert.match(await run(), /^original matches\s+\[team-memory code hints\]/);
+      assert.equal(await run(), "original matches");
+      assert.equal(readTelemetry({ sessionId: input.sessionID }).summary.autoCodeSearches, 1);
+      assert.equal(input.args.command, "rg expireSession");
+
+      const count = qdrant.callLog.length;
+      const denied = await plugin.server({ directory: path.join(dir, "excluded") });
+      const out = { parts: [{ type: "text", text: query }] };
+      await denied["chat.message"]({ sessionID: "denied" }, out);
+      assert.equal(out.parts.length, 1);
+      assert.equal(qdrant.callLog.length, count);
+
+      saveConfig({ opencodeRetrieval: { memories: false, searches: false } });
+      assert.doesNotMatch(await prompt("oc-off", query), /UTC expiry/);
+      input.sessionID = "oc-prefetch-off";
+      assert.equal(await run(), "original matches");
+
+      saveConfig({ opencodeRetrieval: { memories: true, searches: true, timeoutMs: 65 } });
+      qdrant.delayMemory = true;
+      const start = Date.now();
+      const partial = await prompt("oc-timeout", query);
+      assert.match(partial, /expireSession/);
+      assert.doesNotMatch(partial, /UTC expiry/);
+      assert.ok(Date.now() - start < 900);
+      assert.ok(readTelemetry({ sessionId: "oc-timeout" }).recentEvents.some(e =>
+        e.event === "auto_search_memory" && !e.ok && e.detail.includes("timeout")));
+    } finally {
+      qdrant.delayMemory = false;
+      saveConfig(cfg);
+    }
   });
 
   it("loads OpenCode v2 plugin hooks, enforces Read Guard allowlist, and serves MCP", async () => {
