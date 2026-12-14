@@ -2,10 +2,13 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
+import { compressCommandOutput, extractBashReadTarget } from "./core/compressor.js";
 import { buildFileSkeleton } from "./core/chunker.js";
-import { ensureDefaultConfigExists, isPathAllowed, loadConfig } from "./core/config.js";
+import { ensureDefaultConfigExists, expandUser, isPathAllowed, loadConfig } from "./core/config.js";
 import { createApiHandler } from "./core/http-api.js";
 import {
+  buildCompactBrief,
+  buildDeduplicatedHints,
   computeRepoId,
   getRepoContext,
   getSymbol,
@@ -42,7 +45,7 @@ function makeTool({ toolName, description, parameters, concurrencySafe = true, r
     output: {
       schema: { type: "object" },
       render(_args, value) {
-        return [{ type: "text", text: JSON.stringify(value, null, 2) }];
+        return [{ type: "text", text: JSON.stringify(value) }];
       },
     },
     isConcurrencySafe: () => concurrencySafe,
@@ -205,23 +208,55 @@ export function apply(ctx) {
         if (!cfg.hooks.sessionBrief) return "";
         return [
           "[dshqdrant-teamMemory]",
-          "- Before reading large files or re-exploring a repo, call `team_memory_get_repo_context` or `team_memory_search_code` + `team_memory_get_symbol`.",
-          "- Search past choices with `team_memory_search_memory` and persist key decisions, gotchas, or session handoffs (1-3 factual sentences) via `team_memory_save_memory`.",
+          "- Prefer `team_memory_search_code` + `team_memory_get_symbol` (or bounded `read`) over `bash` `cat`/`sed`/`grep` on code files.",
+          "- Search past choices with `team_memory_search_memory` and save concise decisions, gotchas, or handoffs (1-3 factual sentences) via `team_memory_save_memory`.",
+          "- After saving a `handoff` on long tasks, wrap up cleanly so work continues in a fresh session instead of compounding context cost.",
         ].join("\n");
       },
     });
   });
 
   // Read Guard hook: block duplicate unchanged reads & oversized unbounded reads on first attempt
+  // Covers both `read` tool and `bash` file-dump commands (cat/nl/sed/head/tail) via exec.arguments.
   const sessionReads = new Map();
   ctx.tools.guard((execution) => {
     try {
       const cfg = loadConfig();
       if (!cfg.hooks.readGuard) return undefined;
-      if (execution?.name !== "read") return undefined;
 
-      const args = execution?.args || {};
-      const filePath = String(args.file_path || args.path || "").trim();
+      const toolName = String(execution?.name || "");
+      const args = execution?.arguments || execution?.args || {};
+      const workspaceHint = String(
+        execution?.agent?.session?.cwd ||
+          execution?.cwd ||
+          execution?.workspace ||
+          ""
+      ).trim();
+      const baseCwd = workspaceHint || process.cwd();
+
+      let filePath = "";
+      let isBounded = false;
+      let isBash = false;
+
+      if (toolName === "read") {
+        const rawPath = String(args.file_path || args.path || "").trim();
+        if (!rawPath) return undefined;
+        const expanded = expandUser(rawPath);
+        filePath = path.isAbsolute(expanded) ? path.resolve(expanded) : path.resolve(baseCwd, expanded);
+        const offset = args.offset;
+        const limit = args.limit;
+        isBounded = offset !== undefined && limit !== undefined && Number(limit) > 0;
+      } else if (toolName === "bash" && cfg.hooks.bashReadGuard) {
+        const cmd = String(args.command || args.cmd || "").trim();
+        const target = extractBashReadTarget(cmd, baseCwd);
+        if (!target || target.bounded) return undefined;
+        filePath = target.filePath;
+        isBounded = false;
+        isBash = true;
+      } else {
+        return undefined;
+      }
+
       if (!filePath || !fs.existsSync(filePath)) return undefined;
       if (!isPathAllowed(filePath).allowed) return undefined;
 
@@ -237,33 +272,25 @@ export function apply(ctx) {
       }
       st.step += 1;
 
-      const offset = args.offset;
-      const limit = args.limit;
-      const isBounded = offset !== undefined && limit !== undefined && Number(limit) > 0;
       const sha1 = getFileSha1(filePath);
-
       if (!isBounded && sha1) {
-        const workspaceHint =
-          String(
-            execution?.agent?.session?.cwd ||
-              execution?.cwd ||
-              execution?.workspace ||
-              ""
-          ).trim() || path.dirname(filePath);
-        const repoId = computeRepoId(resolveRepoRoot(workspaceHint));
+        const repoId = computeRepoId(resolveRepoRoot(workspaceHint || path.dirname(filePath)));
         const stat = fs.statSync(filePath);
         const prev = st.reads.get(filePath);
         if (prev && prev.sha1 === sha1 && st.step - prev.step <= READ_WINDOW) {
+          st.reads.delete(filePath);
           recordEvent({
             platform: "dsh",
             sessionId: sessKey,
             repoId,
-            event: "read_guard_dup",
+            event: isBash ? "bash_read_guard_dup" : "read_guard_dup",
             tokensSavedEst: Math.max(200, Math.round(stat.size / 4)),
             detail: `${path.basename(filePath)} (unchanged since step ${prev.step})`,
             ok: true,
           });
-          return `Blocked duplicate full read of ${path.basename(filePath)} (unchanged since step ${prev.step}). Reuse the prior read output, pass offset+limit, or use team_memory_get_symbol.`;
+          return {
+            reason: `Blocked duplicate full read of ${path.basename(filePath)} (unchanged since step ${prev.step}). Reuse the prior read output, pass offset+limit, or use team_memory_get_symbol (retry once if strictly required).`,
+          };
         }
 
         if (stat.isFile() && stat.size <= 512_000) {
@@ -286,12 +313,14 @@ export function apply(ctx) {
                   platform: "dsh",
                   sessionId: sessKey,
                   repoId,
-                  event: "read_guard_large",
+                  event: isBash ? "bash_read_guard_large" : "read_guard_large",
                   tokensSavedEst: Math.max(250, Math.round((text.length - skel.length) / 4)),
                   detail: `${path.basename(filePath)} (${lineCount} lines -> skeleton)`,
                   ok: true,
                 });
-                return `File ${path.basename(filePath)} has ${lineCount} lines (>400). Use offset+limit or team_memory_get_symbol instead, or retry once if a full read is strictly required.\n${skel}`;
+                return {
+                  reason: `File ${path.basename(filePath)} has ${lineCount} lines (>400). Use team_memory_get_symbol or bounded read/sed instead, or retry once if a full read is strictly required.\n${skel}`,
+                };
               }
             }
           }
@@ -310,31 +339,215 @@ export function apply(ctx) {
     return undefined;
   });
 
-  // Post-Edit incremental Qdrant indexing hook
-  ctx.on("tools/post-execute", async (execution, _args, next) => {
-    const result = await next();
+  // Post-Execute hook: incremental Qdrant indexing + embedded pure-JS RTK output compression
+  ctx.on("tools/post-execute", async (execution, result, next) => {
+    const decision = await next();
     try {
       const cfg = loadConfig();
-      if (!cfg.hooks.postEditIndex) return result;
       const toolName = String(execution?.name || "");
-      if (toolName !== "edit" && toolName !== "write") return result;
-      const filePath = String(execution?.args?.file_path || execution?.args?.path || "").trim();
-      if (!filePath) return result;
-      if (!isPathAllowed(filePath).allowed) return result;
+      const args = execution?.arguments || execution?.args || {};
+      const cwd = String(
+        execution?.agent?.session?.cwd ||
+          execution?.cwd ||
+          execution?.workspace ||
+          ""
+      ).trim();
       const meta = sessionMeta(execution);
-      const repoPath =
-        String(
-          execution?.agent?.session?.cwd ||
-            execution?.cwd ||
-            execution?.workspace ||
-            ""
-        ).trim() || path.dirname(filePath);
-      void indexFile(repoPath, filePath, cfg, meta).catch(() => {});
+
+      if (cfg.hooks.postEditIndex && (toolName === "edit" || toolName === "write")) {
+        const rawPath = String(args.file_path || args.path || "").trim();
+        if (rawPath) {
+          const expanded = expandUser(rawPath);
+          const filePath = path.isAbsolute(expanded)
+            ? path.resolve(expanded)
+            : path.resolve(cwd || process.cwd(), expanded);
+          if (isPathAllowed(filePath).allowed) {
+            const repoPath = cwd || path.dirname(filePath);
+            void indexFile(repoPath, filePath, cfg, meta).catch(() => {});
+          }
+        }
+      }
+
+      if (
+        cfg.hooks.rtkRewrite &&
+        decision?.kind !== "block" &&
+        (toolName === "bash" || toolName === "job_output")
+      ) {
+        const cmd = String(args.command || args.cmd || toolName);
+        const rawContent = Array.isArray(decision?.content)
+          ? decision.content
+          : Array.isArray(result?.content)
+            ? result.content
+            : null;
+        if (rawContent && rawContent.length > 0) {
+          let anyCompressed = false;
+          let savedTokens = 0;
+          let rawLen = 0;
+          let outLen = 0;
+          let mode = "generic";
+          const nextContent = rawContent.map((block) => {
+            if (!block || block.type !== "text" || typeof block.text !== "string") {
+              return block;
+            }
+            const res = compressCommandOutput(cmd, block.text);
+            if (!res.compressed) return block;
+            anyCompressed = true;
+            savedTokens += res.tokensSavedEst;
+            rawLen += res.rawChars;
+            outLen += res.outChars;
+            mode = res.mode;
+            return { ...block, text: res.text };
+          });
+          if (anyCompressed) {
+            const repoId = cwd ? computeRepoId(resolveRepoRoot(cwd)) : "";
+            recordEvent({
+              ...meta,
+              repoId,
+              event: "rtk_compress",
+              tokensSavedEst: savedTokens,
+              detail: `${mode}: ${cmd.slice(0, 48)} (${rawLen} -> ${outLen} chars)`,
+              ok: true,
+            });
+            const { value: _ignoredValue, ...restDecision } = decision || {};
+            return { ...restDecision, kind: "accept", content: nextContent };
+          }
+        }
+      }
     } catch {
       // Fail open
     }
-    return result;
+    return decision;
   });
+
+  // Cache-safe pre-step hook: startup brief (400ch), deduplicated code hints (320ch), and long-session handoff nudge
+  const sessionPreStepState = new Map();
+  function makeReminderMessage(text, form) {
+    const block = Object.freeze({ type: "text", text: `<system-reminder>\n${text}\n</system-reminder>` });
+    return Object.freeze({
+      id: crypto.randomUUID(),
+      role: "user",
+      content: Object.freeze([block]),
+      source: Object.freeze({ kind: "dshqdrant-teamMemory", form }),
+    });
+  }
+
+  function extractLatestPromptText(messages) {
+    if (!Array.isArray(messages)) return "";
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i];
+      if (!m || m.source?.kind === "dshqdrant-teamMemory") continue;
+      if (Array.isArray(m.content)) {
+        const joined = m.content
+          .filter((c) => c && c.type === "text" && typeof c.text === "string")
+          .map((c) => c.text)
+          .join("\n")
+          .trim();
+        if (joined && !joined.startsWith("<system-reminder>")) return joined;
+      } else if (typeof m.content === "string" && m.content.trim() && !m.content.trim().startsWith("<system-reminder>")) {
+        return m.content.trim();
+      }
+    }
+    return "";
+  }
+
+  if (typeof ctx.on === "function") {
+    ctx.on("agent/pre-step", async ({ agent, step, signal }, next) => {
+      const decision = await next();
+      try {
+        if (!decision || decision.kind === "reject" || signal?.aborted) return decision;
+        const baseMessages = Array.isArray(decision.messages) ? decision.messages : [];
+        if (step === 1 && baseMessages.length === 0) return decision;
+
+        const cfg = loadConfig();
+        const sessId = String(agent?.session?.id || "dsh-session");
+        let st = sessionPreStepState.get(sessId);
+        if (!st) {
+          if (sessionPreStepState.size >= 50) {
+            const oldest = sessionPreStepState.keys().next().value;
+            if (oldest !== undefined) sessionPreStepState.delete(oldest);
+          }
+          st = { briefSent: false, recentHintTurns: [], totalSteps: 0, lastNudgeStep: 0 };
+          sessionPreStepState.set(sessId, st);
+        }
+        st.totalSteps += 1;
+
+        const cwd = String(agent?.session?.cwd || "").trim();
+        const meta = { platform: "dsh", sessionId: sessId };
+        const additions = [];
+
+        if (cwd && fs.existsSync(cwd)) {
+          if (cfg.hooks.sessionBrief && !st.briefSent) {
+            st.briefSent = true;
+            try {
+              const brief = await Promise.race([
+                buildCompactBrief(cwd, cfg, meta),
+                new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), 1500).unref()),
+              ]);
+              if (brief?.text) {
+                additions.push(makeReminderMessage(brief.text, "brief"));
+              }
+            } catch {
+              // fail open
+            }
+          }
+
+          if (cfg.hooks.codeHints) {
+            const promptText = extractLatestPromptText(baseMessages);
+            if (promptText) {
+              try {
+                const recentKeys = st.recentHintTurns.flat();
+                const hints = await Promise.race([
+                  buildDeduplicatedHints(cwd, promptText, recentKeys, cfg, meta),
+                  new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), 1500).unref()),
+                ]);
+                if (hints?.text) {
+                  st.recentHintTurns.push(hints.emittedKeys || []);
+                  if (st.recentHintTurns.length > 5) {
+                    st.recentHintTurns = st.recentHintTurns.slice(-5);
+                  }
+                  additions.push(makeReminderMessage(hints.text, "code-hints"));
+                }
+              } catch {
+                // fail open
+              }
+            }
+          }
+        }
+
+        const threshold = Number(cfg.handoffNudgeSteps || 120);
+        if (
+          cfg.hooks.handoffNudge &&
+          st.totalSteps >= threshold &&
+          (st.lastNudgeStep === 0 || st.totalSteps - st.lastNudgeStep >= 60)
+        ) {
+          st.lastNudgeStep = st.totalSteps;
+          const repoId = cwd && fs.existsSync(cwd) ? computeRepoId(resolveRepoRoot(cwd)) : "";
+          recordEvent({
+            ...meta,
+            repoId,
+            event: "handoff_nudge",
+            detail: `step ${st.totalSteps}`,
+            ok: true,
+          });
+          additions.push(
+            makeReminderMessage(
+              `[team-memory] Long session (${st.totalSteps} steps). Save a concise handoff via team_memory_save_memory(kind="handoff") and start a fresh session to avoid quadratic context cost.`,
+              "handoff-nudge"
+            )
+          );
+        }
+
+        if (!additions.length) return decision;
+        return {
+          ...decision,
+          kind: "enter",
+          messages: [...baseMessages, ...additions],
+        };
+      } catch {
+        return decision;
+      }
+    });
+  }
 
   // Web Configuration UI API mounted on DSH webServer
   ctx.inject(["webServer"], (scoped) => {
