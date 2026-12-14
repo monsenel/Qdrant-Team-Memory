@@ -59,8 +59,10 @@ if [ ! -f "$CONFIG_DIR/config.json" ]; then
     "sessionBrief": true,
     "codeHints": true,
     "readGuard": true,
+    "bashReadGuard": true,
     "rtkRewrite": true,
-    "postEditIndex": true
+    "postEditIndex": true,
+    "handoffNudge": true
   }
 }
 JSON

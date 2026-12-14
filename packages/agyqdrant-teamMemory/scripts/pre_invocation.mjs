@@ -5,11 +5,10 @@ import os from "node:os";
 import path from "node:path";
 
 import { isPathAllowed, loadConfig } from "../core/config.js";
-import { codeHints, computeRepoId, recentMemories, resolveRepoRoot } from "../core/store.js";
+import { buildDeduplicatedHints, computeRepoId, recentMemories, resolveRepoRoot } from "../core/store.js";
 
-const TRIVIAL_RE =
-  /^(yes|no|ok|okay|go|do it|continue|proceed|thanks|thank you|lgtm|looks good|sure)[\s!?.]*$/i;
 const STEP_MILESTONES = [180, 350];
+const MAX_RECENT_HINT_TURNS = 4;
 
 function noop() {
   process.stdout.write("{}\n");
@@ -43,7 +42,7 @@ function loadState(statePath) {
   try {
     return JSON.parse(fs.readFileSync(statePath, "utf8"));
   } catch {
-    return { last_prompt_hash: "", last_compactions: 0, nudged_steps: [] };
+    return { last_prompt_hash: "", last_compactions: 0, nudged_steps: [], recent_hint_turns: [] };
   }
 }
 
@@ -67,7 +66,6 @@ async function main() {
   }
 
   const cfg = loadConfig();
-  if (!cfg.hooks.codeHints) noop();
 
   const workspacePaths = payload.workspacePaths || [];
   const rawRepo = workspacePaths[0] || payload.cwd || "";
@@ -87,6 +85,7 @@ async function main() {
   const prevCompactions = Number(state.last_compactions || 0);
   if (compactions > prevCompactions && compactions > 0) {
     state.last_compactions = compactions;
+    state.recent_hint_turns = [];
     try {
       const repoId = computeRepoId(repoRoot);
       const mems = await Promise.race([
@@ -104,35 +103,44 @@ async function main() {
     }
   }
 
+  if (!Array.isArray(state.recent_hint_turns)) state.recent_hint_turns = [];
   const prompt = String(payload.lastUserInput || "").trim();
   const promptHash = prompt ? crypto.createHash("sha1").update(prompt, "utf8").digest("hex") : "";
-  if (promptHash && promptHash !== state.last_prompt_hash) {
+  if (cfg.hooks.codeHints && promptHash && promptHash !== state.last_prompt_hash) {
     state.last_prompt_hash = promptHash;
-    if (prompt.length >= 15 && !prompt.startsWith("/") && !TRIVIAL_RE.test(prompt)) {
-      try {
-        const res = await Promise.race([
-          codeHints(repoRoot, prompt.slice(0, 500), 4, 0.48, cfg, {
-            platform: "antigravity",
-            sessionId: convId,
-          }),
-          new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), 1800)),
-        ]);
-        if (res?.hint_block) parts.push(res.hint_block);
-      } catch {
-        // fail open
+    try {
+      const res = await Promise.race([
+        buildDeduplicatedHints(repoRoot, prompt.slice(0, 500), state.recent_hint_turns.flat(), cfg, {
+          platform: "antigravity",
+          sessionId: convId,
+        }),
+        new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), 1800)),
+      ]);
+      if (res?.text) {
+        parts.push(res.text);
+        if (Array.isArray(res.emittedKeys) && res.emittedKeys.length) {
+          state.recent_hint_turns.push(res.emittedKeys);
+          if (state.recent_hint_turns.length > MAX_RECENT_HINT_TURNS) {
+            state.recent_hint_turns = state.recent_hint_turns.slice(-MAX_RECENT_HINT_TURNS);
+          }
+        }
       }
+    } catch {
+      // fail open
     }
   }
 
   const numSteps = Number(payload.initialNumSteps || 0);
   if (!Array.isArray(state.nudged_steps)) state.nudged_steps = [];
-  for (const milestone of STEP_MILESTONES) {
-    if (numSteps >= milestone && !state.nudged_steps.includes(milestone)) {
-      state.nudged_steps.push(milestone);
-      parts.push(
-        `[team-memory] Session reached ${numSteps} steps — at the next milestone, save a handoff via save_memory and recommend starting a fresh chat to cut quadratic token costs.`
-      );
-      break;
+  if (cfg.hooks.handoffNudge !== false) {
+    for (const milestone of STEP_MILESTONES) {
+      if (numSteps >= milestone && !state.nudged_steps.includes(milestone)) {
+        state.nudged_steps.push(milestone);
+        parts.push(
+          `[team-memory] Session reached ${numSteps} steps — at the next milestone, save a handoff via save_memory and recommend starting a fresh chat to cut quadratic token costs.`
+        );
+        break;
+      }
     }
   }
 
