@@ -1224,6 +1224,19 @@ test("telemetry tracks emitted context overhead, inputTokens, cachedTokens, and 
     assert.equal(estTel.summary.baselineTokensEst, 1000);
     assert.equal(estTel.summary.savingsPct, 75);
     assert.equal(estTel.summary.netSavingsPct, null);
+
+    // Parses legacy rtk_compress detail "(raw -> out chars)" when rawTokensEst is absent
+    clearTelemetry();
+    recordEvent({
+      platform: "opencode",
+      sessionId: "s-rtk",
+      event: "rtk_compress",
+      tokensSavedEst: 500,
+      detail: "search: rg foo (4000 -> 2000 chars)",
+    });
+    const rtkTel = readTelemetry({ sessionId: "s-rtk" });
+    assert.equal(rtkTel.summary.baselineTokensEst, 1000);
+    assert.equal(rtkTel.summary.savingsPct, 50);
   } finally {
     env.cleanup();
   }

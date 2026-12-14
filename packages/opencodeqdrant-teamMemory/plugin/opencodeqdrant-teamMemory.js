@@ -316,6 +316,7 @@ function handleAfterTool(toolName, args, outputObj, directory, sessionKey) {
           repoId,
           event: "rtk_compress",
           tokensSavedEst: bestRes.tokensSavedEst,
+          rawTokensEst: Math.round(bestRes.rawChars / 4),
           detail: `${bestRes.mode}: ${cmd.slice(0, 48)} (${bestRes.rawChars} -> ${bestRes.outChars} chars)`,
           ok: true,
         });

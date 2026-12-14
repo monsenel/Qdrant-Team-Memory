@@ -54,6 +54,7 @@ function main() {
         repoId,
         event: "rtk_compress",
         tokensSavedEst: comp.tokensSavedEst,
+        rawTokensEst: Math.round(comp.rawChars / 4),
         detail: `${comp.mode}: ${cmd.slice(0, 48)} (${comp.rawChars} -> ${comp.outChars} chars)`,
         ok: (res.status ?? 0) === 0,
       });

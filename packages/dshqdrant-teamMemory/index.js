@@ -405,6 +405,7 @@ export function apply(ctx) {
               repoId,
               event: "rtk_compress",
               tokensSavedEst: savedTokens,
+              rawTokensEst: Math.round(rawLen / 4),
               detail: `${mode}: ${cmd.slice(0, 48)} (${rawLen} -> ${outLen} chars)`,
               ok: true,
             });

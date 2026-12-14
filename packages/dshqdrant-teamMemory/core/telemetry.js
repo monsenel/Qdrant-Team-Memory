@@ -162,6 +162,8 @@ function categoryForEvent(ev) {
 
 function eventRawTokens(ev) {
   if (Number(ev.rawTokensEst) > 0) return Math.round(Number(ev.rawTokensEst));
+  const m = String(ev.detail || "").match(/\((\d+)\s*->\s*(\d+)\s*chars\)/);
+  if (m) return Math.round(Number(m[1]) / 4);
   const saved = Math.max(0, Number(ev.tokensSavedEst || 0));
   if (saved <= 0) return 0;
   return saved + Math.round(Math.max(0, Number(ev.contextBytes || 0)) / 4);
