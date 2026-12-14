@@ -28,6 +28,7 @@ jobs:
       - name: Build and verify archives
         run: |
           node scripts/sync-and-pack.mjs --archives
+          (cd dist && sha256sum -c SHA256SUMS)
           for name in agyqdrant-teamMemory codexqdrant-teamMemory opencodeqdrant-teamMemory zcodeqdrant-teamMemory dshqdrant-teamMemory; do
             ls -la dist/"$name"-*.zip
           done
