@@ -35,6 +35,28 @@ mkdir -p "$MARKETPLACE_DIR/.agents/plugins" "$MARKETPLACE_PLUGIN_DIR"
 cp -a "$SRC_DIR"/. "$MARKETPLACE_PLUGIN_DIR"/
 chmod +x "$MARKETPLACE_PLUGIN_DIR"/bin/*.mjs "$MARKETPLACE_PLUGIN_DIR"/bin/*.sh "$MARKETPLACE_PLUGIN_DIR"/scripts/*.mjs "$MARKETPLACE_PLUGIN_DIR/install.sh" "$MARKETPLACE_PLUGIN_DIR/uninstall.sh"
 
+# Resolve relative hook commands inside the marketplace plugin manifest so native Codex plugin hooks
+# always invoke the stable absolute scripts even when Codex launches hooks with workspace cwd.
+node -e '
+const fs = require("fs");
+const path = require("path");
+const targetDir = process.argv[1];
+const pluginHooksPath = process.argv[2];
+const cfg = JSON.parse(fs.readFileSync(pluginHooksPath, "utf8"));
+for (const groups of Object.values(cfg.hooks || {})) {
+  if (!Array.isArray(groups)) continue;
+  for (const g of groups) {
+    if (!Array.isArray(g.hooks)) continue;
+    for (const h of g.hooks) {
+      if (typeof h.command === "string" && h.command.startsWith("./")) {
+        h.command = path.join(targetDir, h.command.slice(2));
+      }
+    }
+  }
+}
+fs.writeFileSync(pluginHooksPath, JSON.stringify(cfg, null, 2) + "\n", "utf8");
+' "$TARGET_DIR" "$MARKETPLACE_PLUGIN_DIR/hooks/hooks.json"
+
 cat > "$MARKETPLACE_DIR/.agents/plugins/marketplace.json" <<'JSON'
 {
   "name": "local-qdrant-plugins",
