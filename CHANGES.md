@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Added shared `retrieval.js` and `host-usage.js` core modules, telemetry and config dashboard updates, and an OpenCode retrieval benchmark (`scripts/benchmark-opencode-retrieval.mjs`).
+
 ## v0.2.0 — OpenCode & ZCode Harnesses, Embedded RTK Compression, DSH Hook Fixes, and CI/Docker
 
 ### Summary of New Additions
