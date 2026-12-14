@@ -65,6 +65,34 @@ function getFileSha1(filePath) {
   }
 }
 
+/** Resolve a Node.js executable even when running inside a standalone OpenCode binary. */
+export function resolveNodeBinary(execPath = process.execPath, env = process.env) {
+  const override = String(env?.QDRANT_TM_NODE_BIN || "").trim();
+  if (override && fs.existsSync(override)) return override;
+  if (/^node(\.exe)?$/i.test(path.basename(String(execPath || "")))) return execPath;
+
+  const binName = process.platform === "win32" ? "node.exe" : "node";
+  const pathDirs = String(env?.PATH || "").split(path.delimiter).filter(Boolean);
+  const candidates = pathDirs.map((dir) => path.join(dir, binName));
+  if (process.platform !== "win32") {
+    candidates.push("/usr/local/bin/node", "/usr/bin/node", "/opt/homebrew/bin/node");
+  }
+
+  for (const candidate of candidates) {
+    try {
+      if (process.platform === "win32") {
+        if (fs.existsSync(candidate)) return candidate;
+      } else {
+        fs.accessSync(candidate, fs.constants.X_OK);
+        return candidate;
+      }
+    } catch {
+      // try next candidate
+    }
+  }
+  return "node";
+}
+
 function spawnBgIndex(mode, repoPath, filePath, sessionId) {
   try {
     if (!fs.existsSync(BG_INDEX_SCRIPT)) return;
@@ -72,7 +100,7 @@ function spawnBgIndex(mode, repoPath, filePath, sessionId) {
       mode === "file"
         ? [BG_INDEX_SCRIPT, "file", repoPath, filePath]
         : [BG_INDEX_SCRIPT, "repo", repoPath];
-    const child = spawn(process.execPath, args, {
+    const child = spawn(resolveNodeBinary(), args, {
       detached: true,
       stdio: "ignore",
       env: {
@@ -230,20 +258,65 @@ function handleAfterTool(toolName, args, outputObj, directory, sessionKey) {
       cfg.hooks.rtkRewrite &&
       /^(shell|bash)$/i.test(toolName) &&
       outputObj &&
-      typeof outputObj.output === "string"
+      typeof outputObj === "object"
     ) {
       const cmd = String(args?.command || args?.cmd || toolName);
-      const res = compressCommandOutput(cmd, outputObj.output);
-      if (res.compressed) {
-        outputObj.output = res.text;
+      let bestRes = null;
+      const pickBest = (res) => {
+        if (!res?.compressed) return;
+        if (!bestRes || Number(res.tokensSavedEst || 0) > Number(bestRes.tokensSavedEst || 0)) {
+          bestRes = res;
+        }
+      };
+
+      if (typeof outputObj.output === "string") {
+        const res = compressCommandOutput(cmd, outputObj.output);
+        if (res.compressed) {
+          outputObj.output = res.text;
+          pickBest(res);
+        }
+      } else if (
+        outputObj.output &&
+        typeof outputObj.output === "object" &&
+        typeof outputObj.output.output === "string"
+      ) {
+        const res = compressCommandOutput(cmd, outputObj.output.output);
+        if (res.compressed) {
+          outputObj.output = { ...outputObj.output, output: res.text };
+          pickBest(res);
+        }
+      }
+
+      if (typeof outputObj.content === "string") {
+        const res = compressCommandOutput(cmd, outputObj.content);
+        if (res.compressed) {
+          outputObj.content = res.text;
+          pickBest(res);
+        }
+      } else if (Array.isArray(outputObj.content)) {
+        let changed = false;
+        const nextContent = outputObj.content.map((entry) => {
+          if (!entry || typeof entry !== "object" || typeof entry.text !== "string") return entry;
+          const res = compressCommandOutput(cmd, entry.text);
+          if (!res.compressed) return entry;
+          changed = true;
+          pickBest(res);
+          return { ...entry, text: res.text };
+        });
+        if (changed) {
+          outputObj.content = nextContent;
+        }
+      }
+
+      if (bestRes) {
         const repoId = directory ? computeRepoId(resolveRepoRoot(directory)) : "";
         recordEvent({
           platform: "opencode",
           sessionId: sessionKey,
           repoId,
           event: "rtk_compress",
-          tokensSavedEst: res.tokensSavedEst,
-          detail: `${res.mode}: ${cmd.slice(0, 48)} (${res.rawChars} -> ${res.outChars} chars)`,
+          tokensSavedEst: bestRes.tokensSavedEst,
+          detail: `${bestRes.mode}: ${cmd.slice(0, 48)} (${bestRes.rawChars} -> ${bestRes.outChars} chars)`,
           ok: true,
         });
       }
@@ -292,72 +365,75 @@ function extractUserPromptText(parts) {
     .trim();
 }
 
+async function buildPromptReminders(sessionKey, directory, promptText) {
+  const cfg = loadConfig();
+  const st = getSessionState(sessionKey);
+  st.totalSteps += 1;
+
+  const meta = { platform: "opencode", sessionId: sessionKey };
+  const reminders = [];
+
+  if (directory && fs.existsSync(directory)) {
+    if (cfg.hooks.sessionBrief && !st.briefSent) {
+      st.briefSent = true;
+      try {
+        const brief = await Promise.race([
+          buildCompactBrief(directory, cfg, meta),
+          new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), 1500).unref()),
+        ]);
+        if (brief?.text) reminders.push(brief.text);
+      } catch {
+        // fail open
+      }
+    }
+
+    if (cfg.hooks.codeHints && promptText) {
+      try {
+        const hints = await Promise.race([
+          buildDeduplicatedHints(directory, promptText, st.recentHintTurns.flat(), cfg, meta),
+          new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), 2500).unref()),
+        ]);
+        if (hints?.text) {
+          st.recentHintTurns.push(hints.emittedKeys || []);
+          if (st.recentHintTurns.length > 5) {
+            st.recentHintTurns = st.recentHintTurns.slice(-5);
+          }
+          reminders.push(hints.text);
+        }
+      } catch {
+        // fail open
+      }
+    }
+  }
+
+  const threshold = Number(cfg.handoffNudgeSteps || 120);
+  if (
+    cfg.hooks.handoffNudge &&
+    st.totalSteps >= threshold &&
+    (st.lastNudgeStep === 0 || st.totalSteps - st.lastNudgeStep >= 60)
+  ) {
+    st.lastNudgeStep = st.totalSteps;
+    const repoId = directory && fs.existsSync(directory) ? computeRepoId(resolveRepoRoot(directory)) : "";
+    recordEvent({
+      ...meta,
+      repoId,
+      event: "handoff_nudge",
+      detail: `step ${st.totalSteps}`,
+      ok: true,
+    });
+    reminders.push(
+      `[team-memory] Long session (${st.totalSteps} steps). Save a concise handoff via save_memory(kind="handoff") and start a fresh session to avoid quadratic context cost.`
+    );
+  }
+
+  return reminders;
+}
+
 async function handleChatMessage(sessionKey, directory, output) {
   try {
     if (!output || !Array.isArray(output.parts)) return;
-    const cfg = loadConfig();
-    const st = getSessionState(sessionKey);
-    st.totalSteps += 1;
-
-    const meta = { platform: "opencode", sessionId: sessionKey };
-    const reminders = [];
-
-    if (directory && fs.existsSync(directory)) {
-      if (cfg.hooks.sessionBrief && !st.briefSent) {
-        st.briefSent = true;
-        try {
-          const brief = await Promise.race([
-            buildCompactBrief(directory, cfg, meta),
-            new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), 1500).unref()),
-          ]);
-          if (brief?.text) reminders.push(brief.text);
-        } catch {
-          // fail open
-        }
-      }
-
-      if (cfg.hooks.codeHints) {
-        const promptText = extractUserPromptText(output.parts);
-        if (promptText) {
-          try {
-            const hints = await Promise.race([
-              buildDeduplicatedHints(directory, promptText, st.recentHintTurns.flat(), cfg, meta),
-              new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), 1500).unref()),
-            ]);
-            if (hints?.text) {
-              st.recentHintTurns.push(hints.emittedKeys || []);
-              if (st.recentHintTurns.length > 5) {
-                st.recentHintTurns = st.recentHintTurns.slice(-5);
-              }
-              reminders.push(hints.text);
-            }
-          } catch {
-            // fail open
-          }
-        }
-      }
-    }
-
-    const threshold = Number(cfg.handoffNudgeSteps || 120);
-    if (
-      cfg.hooks.handoffNudge &&
-      st.totalSteps >= threshold &&
-      (st.lastNudgeStep === 0 || st.totalSteps - st.lastNudgeStep >= 60)
-    ) {
-      st.lastNudgeStep = st.totalSteps;
-      const repoId = directory && fs.existsSync(directory) ? computeRepoId(resolveRepoRoot(directory)) : "";
-      recordEvent({
-        ...meta,
-        repoId,
-        event: "handoff_nudge",
-        detail: `step ${st.totalSteps}`,
-        ok: true,
-      });
-      reminders.push(
-        `[team-memory] Long session (${st.totalSteps} steps). Save a concise handoff via save_memory(kind="handoff") and start a fresh session to avoid quadratic context cost.`
-      );
-    }
-
+    const promptText = extractUserPromptText(output.parts);
+    const reminders = await buildPromptReminders(sessionKey, directory, promptText);
     for (const r of reminders) {
       output.parts.push({
         type: "text",
@@ -365,6 +441,19 @@ async function handleChatMessage(sessionKey, directory, output) {
         synthetic: true,
       });
     }
+  } catch {
+    // fail open
+  }
+}
+
+async function handleSessionPrompt(sessionKey, directory, event) {
+  try {
+    if (!event || !event.prompt || typeof event.prompt.text !== "string") return;
+    if (event.prompt.text.includes("<system-reminder>\n[team-memory")) return;
+    const reminders = await buildPromptReminders(sessionKey, directory, event.prompt.text);
+    if (!reminders.length) return;
+    const block = reminders.map((r) => `<system-reminder>\n${r}\n</system-reminder>`).join("\n");
+    event.prompt.text = event.prompt.text ? `${event.prompt.text}\n\n${block}` : block;
   } catch {
     // fail open
   }
@@ -406,7 +495,7 @@ export default {
     };
   },
 
-  // Legacy setup() runtime fallback
+  // OpenCode 2.x setup() runtime
   async setup(ctx) {
     const getDir = () => ctx?.location?.directory || process.cwd();
 
@@ -416,7 +505,7 @@ export default {
           String(event?.tool || ""),
           event?.input || {},
           getDir(),
-          String(event?.sessionID || "opencode")
+          String(event?.sessionID || getDir() || "opencode")
         );
         if (res?.modifiedArgs) {
           event.input = res.modifiedArgs;
@@ -424,12 +513,23 @@ export default {
       });
 
       await ctx.tool.hook("execute.after", (event) => {
+        if (event?.status && event.status !== "completed") return;
         handleAfterTool(
           String(event?.tool || ""),
           event?.input || {},
-          event,
+          event?.result ?? event,
           getDir(),
-          String(event?.sessionID || "opencode")
+          String(event?.sessionID || getDir() || "opencode")
+        );
+      });
+    }
+
+    if (typeof ctx?.session?.hook === "function") {
+      await ctx.session.hook("prompt", async (event) => {
+        await handleSessionPrompt(
+          String(event?.sessionID || getDir() || "opencode"),
+          getDir(),
+          event
         );
       });
     }
