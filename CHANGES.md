@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.2.1
 
 - Added shared `retrieval.js` and `host-usage.js` core modules, telemetry and config dashboard updates, and an OpenCode retrieval benchmark (`scripts/benchmark-opencode-retrieval.mjs`).
 

@@ -191,7 +191,7 @@ async function handleRequest(msg) {
         result: {
           protocolVersion: params?.protocolVersion || "2024-11-05",
           capabilities: { tools: {} },
-          serverInfo: { name: "codexqdrant-teammemory", version: "0.2.0" },
+          serverInfo: { name: "codexqdrant-teammemory", version: "0.2.1" },
         },
       });
     }
