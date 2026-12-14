@@ -121,7 +121,9 @@ function sendMsg(obj) {
 
 async function handleToolCall(toolName, args = {}) {
   const cfg = loadConfig();
-  const meta = { platform: "opencode", sessionId: process.env.OPENCODE_SESSION_ID || "mcp" };
+  const sessionId = typeof args._teamMemorySessionId === "string" && args._teamMemorySessionId.length <= 256
+    ? args._teamMemorySessionId.trim() : "";
+  const meta = { platform: "opencode", sessionId: sessionId || process.env.OPENCODE_SESSION_ID || "mcp" };
   switch (toolName) {
     case "get_repo_context":
       return await getRepoContext(args.repo_path, cfg, meta);

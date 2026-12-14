@@ -751,6 +751,210 @@ describe("Hooks, Telemetry, MCP & DSH Plugin", () => {
     assert.ok(parsedPiped.overwrite?.CommandLine.includes("tm-compress.mjs"));
   });
 
+  it("enforces bash_read_guard, compact session_start brief, and deduplicated pre_invocation hints in Antigravity hooks", async () => {
+    const http = await import("node:http");
+    const agyDir = path.join(TMP, "agy-hooks-repo");
+    fs.mkdirSync(agyDir, { recursive: true });
+    addPolicyRule(agyDir, false);
+    const bigFile = path.join(agyDir, "big_agy.js");
+    fs.writeFileSync(
+      bigFile,
+      Array.from({ length: 440 }, (_, i) => `export function agyFn${i}() { return ${i}; }`).join("\n"),
+      "utf8"
+    );
+    const smallFile = path.join(agyDir, "small_agy.js");
+    fs.writeFileSync(smallFile, "export const small = 1;\n", "utf8");
+
+    const env = {
+      ...process.env,
+      QDRANT_TEAM_MEMORY_CONFIG_DIR: CFG_DIR,
+      QDRANT_TEAM_MEMORY_CACHE_DIR: CACHE_DIR,
+    };
+
+    const uid = `${Date.now()}-${process.pid}`;
+    const bashSess1 = `agy-bash1-${uid}`;
+    const bashSess2 = `agy-bash2-${uid}`;
+    const briefSess = `agy-brief-${uid}`;
+    const invSess = `agy-inv-${uid}`;
+
+    // 1. pre_run_command blocks large unbounded cat with AST skeleton + telemetry rawTokensEst/contextBytes
+    const catLarge = spawnSync(process.execPath, [path.join(AGY_ROOT, "scripts", "pre_run_command.mjs")], {
+      input: JSON.stringify({
+        conversationId: bashSess1,
+        cwd: agyDir,
+        stepIdx: 1,
+        toolCall: { name: "run_command", args: { CommandLine: "cat big_agy.js", Cwd: agyDir } },
+      }),
+      encoding: "utf8",
+      env,
+    });
+    assert.equal(catLarge.status, 0);
+    const catLargeOut = JSON.parse(catLarge.stdout);
+    assert.equal(catLargeOut.decision, "deny");
+    assert.match(catLargeOut.reason, /Large unbounded bash read/);
+    assert.match(catLargeOut.reason, /agyFn0/);
+
+    // Bounded sed slice is allowed
+    const sedBounded = spawnSync(process.execPath, [path.join(AGY_ROOT, "scripts", "pre_run_command.mjs")], {
+      input: JSON.stringify({
+        conversationId: bashSess1,
+        cwd: agyDir,
+        stepIdx: 2,
+        toolCall: { name: "run_command", args: { CommandLine: "sed -n '1,40p' big_agy.js", Cwd: agyDir } },
+      }),
+      encoding: "utf8",
+      env,
+    });
+    assert.equal(sedBounded.status, 0);
+    assert.equal(JSON.parse(sedBounded.stdout).decision, "allow");
+
+    // Cross-hook duplicate detection: pre_read_guard read_file -> pre_run_command cat on same unchanged file
+    const readSmall = spawnSync(process.execPath, [path.join(AGY_ROOT, "scripts", "pre_read_guard.mjs")], {
+      input: JSON.stringify({
+        conversationId: bashSess2,
+        stepIdx: 3,
+        toolCall: { name: "read_file", args: { Path: smallFile } },
+      }),
+      encoding: "utf8",
+      env,
+    });
+    assert.equal(JSON.parse(readSmall.stdout).decision, "allow");
+
+    // Disable rtkRewrite temporarily and verify bashReadGuard still blocks duplicate cat even 25 steps later (48-step window)
+    const prevCfg = loadConfig();
+    saveConfig({ hooks: { ...prevCfg.hooks, rtkRewrite: false } });
+    try {
+      const catDup = spawnSync(process.execPath, [path.join(AGY_ROOT, "scripts", "pre_run_command.mjs")], {
+        input: JSON.stringify({
+          conversationId: bashSess2,
+          cwd: agyDir,
+          stepIdx: 28,
+          toolCall: { name: "run_command", args: { CommandLine: "cat small_agy.js", Cwd: agyDir } },
+        }),
+        encoding: "utf8",
+        env,
+      });
+      assert.equal(catDup.status, 0);
+      const catDupOut = JSON.parse(catDup.stdout);
+      assert.equal(catDupOut.decision, "deny");
+      assert.match(catDupOut.reason, /Duplicate unchanged bash read blocked/);
+    } finally {
+      saveConfig({ hooks: prevCfg.hooks });
+    }
+
+    const tel = readTelemetry({ sessionId: bashSess1 });
+    const largeEv = tel.recentEvents.find((e) => e.event === "bash_read_guard_large");
+    assert.ok(largeEv);
+    assert.ok(Number(largeEv.rawTokensEst) > 0);
+    assert.ok(Number(largeEv.contextBytes) > 0);
+
+    // 2. session_start emits compact <= 400-char brief & pre_invocation deduplicates hints and resets on compaction
+    const qdrantMock = http.createServer((req, res) => {
+      let body = "";
+      req.on("data", (c) => (body += c));
+      req.on("end", () => {
+        res.setHeader("content-type", "application/json");
+        const u = (req.url || "").split("?")[0];
+        if (u.endsWith("/exists")) return res.end(JSON.stringify({ result: { exists: true } }));
+        if (u === "/collections/code_chunks" || u === "/collections/team_memories") {
+          return res.end(JSON.stringify({ result: { status: "green", config: { params: { vectors: { size: 1024 } } } } }));
+        }
+        if (u.endsWith("/index")) return res.end(JSON.stringify({ result: { status: "completed" } }));
+        if (u === "/collections/team_memories/points/scroll") {
+          return res.end(JSON.stringify({ result: { points: [], next_page_offset: null } }));
+        }
+        if (u === "/collections/code_chunks/points/query") {
+          return res.end(
+            JSON.stringify({
+              result: {
+                points: [
+                  {
+                    id: "h1",
+                    score: 0.72,
+                    payload: { file_path: "big_agy.js", symbol_name: "agyFn0", start_line: 1, end_line: 5 },
+                  },
+                ],
+              },
+            })
+          );
+        }
+        res.statusCode = 404;
+        res.end(JSON.stringify({ status: { error: "unexpected" } }));
+      });
+    });
+    await new Promise((resolve) => qdrantMock.listen(0, "127.0.0.1", resolve));
+    const qPort = qdrantMock.address().port;
+    const savedBeforeMock = loadConfig();
+    saveConfig({
+      qdrantUrl: `http://127.0.0.1:${qPort}`,
+      embedProvider: "builtin",
+      hooks: { ...savedBeforeMock.hooks, postEditIndex: false },
+    });
+
+    const runHookAsync = async (scriptPath, inputObj) => {
+      const { spawn } = await import("node:child_process");
+      return new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, [scriptPath], { env, stdio: ["pipe", "pipe", "pipe"] });
+        let stdout = "";
+        let stderr = "";
+        child.stdout.on("data", (d) => (stdout += d));
+        child.stderr.on("data", (d) => (stderr += d));
+        child.on("error", reject);
+        child.on("close", (status) => resolve({ status, stdout, stderr }));
+        child.stdin.end(JSON.stringify(inputObj));
+      });
+    };
+
+    try {
+      const ssRes = await runHookAsync(path.join(AGY_ROOT, "scripts", "session_start.mjs"), {
+        conversationId: briefSess,
+        workspacePaths: [agyDir],
+      });
+      assert.equal(ssRes.status, 0);
+      const ssOut = JSON.parse(ssRes.stdout);
+      const briefText = ssOut.injectSteps?.[0]?.systemMessage?.systemMessage || "";
+      assert.ok(briefText.includes("[team-memory] repo="));
+      assert.ok(briefText.length <= 400);
+
+      const transcriptPath = path.join(TMP, "agy-transcript.jsonl");
+      fs.writeFileSync(transcriptPath, '{"type":"USER"}\n', "utf8");
+
+      const inv1 = await runHookAsync(path.join(AGY_ROOT, "scripts", "pre_invocation.mjs"), {
+        conversationId: invSess,
+        workspacePaths: [agyDir],
+        transcriptPath,
+        lastUserInput: "Please inspect agyFn0 in big_agy.js",
+      });
+      const inv1Out = JSON.parse(inv1.stdout);
+      const msg1 = inv1Out.injectSteps?.[0]?.systemMessage?.systemMessage || "";
+      assert.ok(msg1.includes("[team-memory code hints]"));
+      assert.ok(msg1.includes("agyFn0"));
+
+      // Second turn with a different prompt hitting the same symbol is deduplicated
+      const inv2 = await runHookAsync(path.join(AGY_ROOT, "scripts", "pre_invocation.mjs"), {
+        conversationId: invSess,
+        workspacePaths: [agyDir],
+        transcriptPath,
+        lastUserInput: "Now refactor agyFn0 implementation carefully",
+      });
+      assert.deepEqual(JSON.parse(inv2.stdout), {});
+
+      // Compaction checkpoint resets recent_hint_turns so symbols can be suggested again
+      fs.appendFileSync(transcriptPath, '{"type":"CHECKPOINT"}\n', "utf8");
+      const inv3 = await runHookAsync(path.join(AGY_ROOT, "scripts", "pre_invocation.mjs"), {
+        conversationId: invSess,
+        workspacePaths: [agyDir],
+        transcriptPath,
+        lastUserInput: "Check agyFn0 after compaction",
+      });
+      const inv3Msg = JSON.parse(inv3.stdout).injectSteps?.[0]?.systemMessage?.systemMessage || "";
+      assert.ok(inv3Msg.includes("agyFn0"));
+    } finally {
+      saveConfig(savedBeforeMock);
+      qdrantMock.close();
+    }
+  });
+
   it("records and trims telemetry safely without leaving lockfiles behind", () => {
     recordEvent({ platform: "antigravity", sessionId: "t1", event: "search_code", latencyMs: 12 });
     const data = readTelemetry({ sessionId: "t1" });
@@ -881,6 +1085,69 @@ describe("Hooks, Telemetry, MCP & DSH Plugin", () => {
     assert.ok(briefPart);
     assert.ok(briefPart.text.length <= 440);
 
+    fs.writeFileSync(path.join(ocDir, "small.js"), "const x = 1;");
+    const chain = () => srv["tool.execute.before"](
+      { tool: "bash", sessionID: "oc-chain" }, { args: { command: "cat small.js && cat big.js" } }
+    );
+    await assert.rejects(chain, /Large unbounded read.*big.js/);
+    await chain(); // The failed command never read small.js.
+    await assert.rejects(chain, /duplicate unchanged read of small.js/);
+
+    const toolArgs = { repo_path: ocDir, file_path: "big.js" };
+    const call = { tool: "qdrant-teammemory_get_symbol", sessionID: "oc-mcp-1", input: toolArgs };
+    await hooks["execute.before"](call);
+    const second = { args: toolArgs };
+    await srv["tool.execute.before"]({ tool: "qdrant_teammemory_get_symbol", sessionID: "oc-mcp-2" }, second);
+    const requests = [call.input, second.args].map((args, i) => JSON.stringify({
+      jsonrpc: "2.0", id: i + 1, method: "tools/call", params: { name: "get_symbol", arguments: args },
+    }));
+    const calls = spawnSync(process.execPath, [path.join(OPENCODE_ROOT, "bin", "mcp-server.mjs")], {
+      input: requests.join("\n") + "\n", encoding: "utf8",
+      env: { ...process.env, OPENCODE_TM_NO_UI_SERVER: "1", QDRANT_TEAM_MEMORY_CONFIG_DIR: CFG_DIR, QDRANT_TEAM_MEMORY_CACHE_DIR: CACHE_DIR },
+    });
+    assert.equal(calls.status, 0, calls.stderr);
+    for (const sessionId of ["oc-mcp-1", "oc-mcp-2"]) {
+      assert.equal(readTelemetry({ sessionId }).summary.symbolSlices, 1);
+    }
+
+    // Verify OpenCode server event hook captures assistant message token usage once per message ID
+    assert.equal(typeof srv.event, "function");
+    const msgEv = {
+      event: {
+        type: "message.updated",
+        properties: {
+          info: {
+            id: "msg_oc_1",
+            sessionID: "oc-s2",
+            role: "assistant",
+            time: { created: 1000, completed: 2000 },
+            tokens: { input: 12000, output: 300, reasoning: 0, cache: { read: 45000, write: 0 } },
+          },
+        },
+      },
+    };
+    await srv.event(msgEv);
+    await srv.event(msgEv);
+    const ocUsageTel = readTelemetry({ sessionId: "oc-s2" });
+    assert.equal(ocUsageTel.summary.inputTokens, 12000);
+    assert.equal(ocUsageTel.summary.cachedTokens, 45000);
+    assert.equal(ocUsageTel.summary.baselineSource, "actual");
+
+    // Verify OpenCode session.compacted event clears read-guard state for that session
+    await srv["tool.execute.before"](
+      { tool: "read", sessionID: "oc-s2" },
+      { args: { filePath: allowedBig } }
+    );
+    await srv.event({ event: { type: "session.compacted", properties: { sessionID: "oc-s2" } } });
+    await assert.rejects(
+      () =>
+        srv["tool.execute.before"](
+          { tool: "read", sessionID: "oc-s2" },
+          { args: { filePath: allowedBig } }
+        ),
+      /Large unbounded read/
+    );
+
     // Verify OpenCode 2.5.1 setup() execute.after (result.output + result.content) & error skip
     const v2ShellEvent = {
       tool: "shell",
@@ -917,19 +1184,25 @@ describe("Hooks, Telemetry, MCP & DSH Plugin", () => {
     await sessionHooks["prompt"](promptEvent);
     assert.equal(promptEvent.prompt.text, afterFirstPrompt);
 
-    // Verify OpenCode install.sh & uninstall.sh use mcp.servers schema
+    // Verify OpenCode install.sh & uninstall.sh use flat mcp["qdrant-teammemory"] schema & migrate legacy mcp.servers
     const fakeOc = path.join(TMP, "fake-opencode-cfg");
     fs.mkdirSync(fakeOc, { recursive: true });
-    fs.writeFileSync(path.join(fakeOc, "opencode.json"), JSON.stringify({ model: "test" }) + "\n");
+    fs.writeFileSync(
+      path.join(fakeOc, "opencode.json"),
+      JSON.stringify({
+        model: "test",
+        mcp: { servers: { "qdrant-teammemory": { type: "local", command: ["/old/path"] } } },
+      }) + "\n"
+    );
     const ocInst = spawnSync("bash", [path.join(OPENCODE_ROOT, "install.sh")], {
       encoding: "utf8",
       env: { ...process.env, OPENCODE_CONFIG_DIR: fakeOc, QDRANT_TEAM_MEMORY_CONFIG_DIR: CFG_DIR },
     });
     assert.equal(ocInst.status, 0);
     const ocJson = JSON.parse(fs.readFileSync(path.join(fakeOc, "opencode.json"), "utf8"));
-    assert.equal(ocJson.mcp?.servers?.["qdrant-teammemory"]?.type, "local");
-    assert.ok(Array.isArray(ocJson.mcp?.servers?.["qdrant-teammemory"]?.command));
-    assert.equal(ocJson.mcp?.["qdrant-teammemory"], undefined);
+    assert.equal(ocJson.mcp?.["qdrant-teammemory"]?.type, "local");
+    assert.ok(Array.isArray(ocJson.mcp?.["qdrant-teammemory"]?.command));
+    assert.equal(ocJson.mcp?.servers, undefined);
 
     const ocUninst = spawnSync("bash", [path.join(fakeOc, "qdrant-team-memory", "uninstall.sh")], {
       encoding: "utf8",
