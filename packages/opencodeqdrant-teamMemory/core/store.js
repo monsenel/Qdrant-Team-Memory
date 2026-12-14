@@ -26,7 +26,13 @@ const MAX_SYMBOL_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_MEMORY_SCROLL = 5000;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_REPO_MAP_CHARS = 5000;
+const MAX_CTX_REPO_MAP_CHARS = 1600;
 const MAX_BRIEF_CHARS = 1800;
+const COMPACT_BRIEF_CHARS = 400;
+const COMPACT_HINT_CHARS = 320;
+const TRIVIAL_PROMPT_RE =
+  /^(yes|no|ok|okay|go|do it|continue|proceed|thanks|thank you|lgtm|looks good|sure)[\s!?.]*$/i;
+const bgIndexQueued = new Set();
 const IGNORE_DIRS = new Set([
   ".git",
   "node_modules",
@@ -478,14 +484,16 @@ export async function indexRepo(repoPath, cfg = loadConfig(), meta = {}) {
       repo_map: repoMap,
     });
 
-    recordEvent({
-      ...meta,
-      repoId,
-      event: "index_repo",
-      latencyMs: Date.now() - t0,
-      detail: `${changed.length} files, ${chunksUpserted} chunks`,
-      ok: true,
-    });
+    if (!meta.skipEvent) {
+      recordEvent({
+        ...meta,
+        repoId,
+        event: "index_repo",
+        latencyMs: Date.now() - t0,
+        detail: `${changed.length} files, ${chunksUpserted} chunks`,
+        ok: true,
+      });
+    }
 
     return {
       repo_id: repoId,
@@ -496,14 +504,16 @@ export async function indexRepo(repoPath, cfg = loadConfig(), meta = {}) {
       chunks_upserted: chunksUpserted,
     };
   } catch (err) {
-    recordEvent({
-      ...meta,
-      repoId,
-      event: "index_repo",
-      latencyMs: Date.now() - t0,
-      detail: String(err?.message || err),
-      ok: false,
-    });
+    if (!meta.skipEvent) {
+      recordEvent({
+        ...meta,
+        repoId,
+        event: "index_repo",
+        latencyMs: Date.now() - t0,
+        detail: String(err?.message || err),
+        ok: false,
+      });
+    }
     return unavailable(err, { repo_id: repoId, indexed: 0 });
   }
 }
@@ -829,7 +839,7 @@ export async function searchMemory(
       repoId,
       event: "search_memory",
       latencyMs: Date.now() - t0,
-      tokensSavedEst: results.length * 150,
+      tokensSavedEst: meta.platform === "codex" ? 0 : results.length * 150,
       detail: `${results.length} hits for "${String(query || "").slice(0, 60)}"`,
       ok: true,
     });
@@ -1050,12 +1060,25 @@ export async function purgeRepo({ repoId = "", repoPath = "", keepMemories = fal
   };
 }
 
+export function queueBackgroundIndex(repoPath, cfg = loadConfig(), meta = {}) {
+  const repoRoot = resolveRepoRoot(repoPath);
+  const repoId = computeRepoId(repoRoot);
+  if (bgIndexQueued.has(repoId)) return false;
+  if (!isPathAllowed(repoRoot).allowed) return false;
+  bgIndexQueued.add(repoId);
+  void indexRepo(repoRoot, cfg, { ...meta, skipEvent: true }).catch(() => {
+    bgIndexQueued.delete(repoId);
+  });
+  return true;
+}
+
 export async function getRepoContext(repoPath, cfg = loadConfig(), meta = {}) {
   const t0 = Date.now();
   const repoRoot = resolveRepoRoot(repoPath);
   const repoId = computeRepoId(repoRoot);
   const cache = loadRepoCache(repoId);
   const gitMeta = gitMetadata(repoRoot);
+  const allowed = isPathAllowed(repoRoot).allowed;
   let memories = [];
   let memoriesUnavailable = false;
   try {
@@ -1063,13 +1086,45 @@ export async function getRepoContext(repoPath, cfg = loadConfig(), meta = {}) {
   } catch {
     memoriesUnavailable = true;
   }
+
+  const compactMemories = (memories || []).map((m) => ({
+    id: String(m.id || "").slice(0, 12),
+    kind: m.kind,
+    branch: m.branch || "",
+    content: String(m.content || "").replace(/\s+/g, " ").trim().slice(0, 240),
+    updated_at: m.updated_at || "",
+  }));
+
+  const commits = (gitMeta.recent_commits || [])
+    .slice(0, 5)
+    .map((c) => String(c).replace(/\s+/g, " ").slice(0, 90));
+
+  let repoMap = cache.repo_map || "";
+  let indexingQueued = false;
+  if (!repoMap) {
+    if (!allowed) {
+      repoMap = "Not indexed (path outside allowlist).";
+    } else if (meta.autoIndex !== false) {
+      indexingQueued = queueBackgroundIndex(repoRoot, cfg, meta);
+      repoMap = "Indexing queued in background; call search_code or get_symbol shortly.";
+    } else {
+      repoMap = "Not indexed yet. Call index_repo(repo_path).";
+    }
+  } else if (repoMap.length > MAX_CTX_REPO_MAP_CHARS) {
+    let clipped = repoMap.slice(0, MAX_CTX_REPO_MAP_CHARS);
+    const lastNl = clipped.lastIndexOf("\n");
+    if (lastNl > 400) clipped = clipped.slice(0, lastNl);
+    repoMap = `${clipped}\n... (truncated; use search_code or get_symbol)`;
+  }
+
   const out = {
     repo_id: repoId,
     branch: gitMeta.branch || "",
-    recent_commits: gitMeta.recent_commits || [],
-    memories,
-    repo_map: cache.repo_map || "Not indexed yet. Call index_repo(repo_path).",
+    recent_commits: commits,
+    memories: compactMemories,
+    repo_map: repoMap,
   };
+  if (indexingQueued) out.indexing_queued = true;
   if (memoriesUnavailable) out.memories_unavailable = true;
   if (!meta.skipEvent) {
     recordEvent({
@@ -1077,35 +1132,37 @@ export async function getRepoContext(repoPath, cfg = loadConfig(), meta = {}) {
       repoId,
       event: "get_repo_context",
       latencyMs: Date.now() - t0,
-      tokensSavedEst: memories.length * 120 + (cache.repo_map ? 400 : 0),
-      detail: `${memories.length} memories`,
+      tokensSavedEst: meta.platform === "codex" ? 0 : compactMemories.length * 120 + (cache.repo_map ? 400 : 0),
+      detail: `${compactMemories.length} memories`,
       ok: !memoriesUnavailable,
     });
   }
   return out;
 }
 
-export function formatSessionBrief(repoId, meta, memories, repoMap, indexingQueued = false) {
+export function formatSessionBrief(repoId, meta, memories, repoMap, indexingQueued = false, maxChars = MAX_BRIEF_CHARS) {
+  const budget = Math.max(200, Number(maxChars || MAX_BRIEF_CHARS));
   const lines = [`[team-memory] repo=${repoId}`];
   if (meta?.is_git) {
     lines.push(`Branch: ${meta.branch || ""}`);
     if (Array.isArray(meta.recent_commits) && meta.recent_commits.length) {
-      lines.push(`Recent commits: ${meta.recent_commits.slice(0, 5).join(" | ")}`);
+      lines.push(`Recent commits: ${meta.recent_commits.slice(0, 4).join(" | ")}`);
     }
   }
   if (Array.isArray(memories) && memories.length) {
     lines.push("Active memories:");
-    for (const mem of memories.slice(0, 5)) {
-      const snippet = String(mem.content || "").replace(/\s+/g, " ").slice(0, 220);
+    const snippetBudget = budget <= 500 ? 110 : 220;
+    for (const mem of memories.slice(0, budget <= 500 ? 3 : 5)) {
+      const snippet = String(mem.content || "").replace(/\s+/g, " ").slice(0, snippetBudget);
       lines.push(`- [${mem.kind}] (${String(mem.id).slice(0, 8)}) ${snippet}`);
     }
   } else {
     lines.push("Active memories: none recorded yet.");
   }
 
-  if (repoMap) {
+  if (repoMap && budget > 450) {
     const used = lines.reduce((acc, l) => acc + l.length + 1, 0);
-    const remaining = MAX_BRIEF_CHARS - used - 40;
+    const remaining = budget - used - 40;
     if (remaining > 120) {
       let excerpt = repoMap.slice(0, remaining);
       if (repoMap.length > remaining) {
@@ -1118,5 +1175,94 @@ export function formatSessionBrief(repoId, meta, memories, repoMap, indexingQueu
   } else if (indexingQueued) {
     lines.push("Code index: initial background AST indexing queued.");
   }
-  return lines.join("\n").slice(0, MAX_BRIEF_CHARS);
+  return lines.join("\n").slice(0, budget);
+}
+
+export async function buildCompactBrief(repoPath, cfg = loadConfig(), meta = {}) {
+  const t0 = Date.now();
+  const repoRoot = resolveRepoRoot(repoPath);
+  const repoId = computeRepoId(repoRoot);
+  if (!isPathAllowed(repoRoot).allowed) {
+    return { repoId, text: "", indexingQueued: false };
+  }
+  const gitMeta = gitMetadata(repoRoot);
+  const cache = loadRepoCache(repoId);
+  let memories = [];
+  try {
+    memories = await recentMemories(repoId, 3, cfg, true);
+  } catch {
+    memories = [];
+  }
+  let indexingQueued = false;
+  if (!cache.repo_map && meta.autoIndex !== false) {
+    indexingQueued = queueBackgroundIndex(repoRoot, cfg, meta);
+  }
+  const text = formatSessionBrief(repoId, gitMeta, memories, cache.repo_map || "", indexingQueued, COMPACT_BRIEF_CHARS);
+  if (!meta.skipEvent && text) {
+    recordEvent({
+      ...meta,
+      repoId,
+      event: "session_start",
+      latencyMs: Date.now() - t0,
+      tokensSavedEst: 0,
+      detail: `${memories.length} memories (${text.length}ch)`,
+      ok: true,
+    });
+  }
+  return { repoId, text, indexingQueued };
+}
+
+export async function buildDeduplicatedHints(repoPath, promptText, recentPointers = [], cfg = loadConfig(), meta = {}) {
+  const t0 = Date.now();
+  const prompt = String(promptText || "").trim();
+  if (prompt.length < 12 || prompt.startsWith("/") || TRIVIAL_PROMPT_RE.test(prompt)) {
+    return { text: "", emittedKeys: [], tokensSavedEst: 0 };
+  }
+  const repoRoot = resolveRepoRoot(repoPath);
+  const repoId = computeRepoId(repoRoot);
+  if (!isPathAllowed(repoRoot).allowed) {
+    return { text: "", emittedKeys: [], tokensSavedEst: 0 };
+  }
+
+  const res = await searchCode(repoRoot, prompt.slice(0, 500), 4, cfg, { ...meta, skipEvent: true });
+  if (res.unavailable || !Array.isArray(res.results) || !res.results.length) {
+    return { text: "", emittedKeys: [], tokensSavedEst: 0 };
+  }
+
+  const seen = new Set(Array.isArray(recentPointers) ? recentPointers : []);
+  const header = "[team-memory code hints]";
+  const lines = [header];
+  let size = header.length;
+  const emittedKeys = [];
+
+  for (const hit of res.results) {
+    if ((hit.score || 0) < 0.48 || !hit.file_path || !hit.symbol_name) continue;
+    const key = `${hit.file_path}:${hit.symbol_name}:${hit.start_line}-${hit.end_line}`;
+    if (seen.has(key)) continue;
+    const line = `- ${hit.file_path}:L${hit.start_line}-${hit.end_line} (${hit.symbol_name})`;
+    if (size + line.length + 1 > COMPACT_HINT_CHARS) continue;
+    lines.push(line);
+    size += line.length + 1;
+    seen.add(key);
+    emittedKeys.push(key);
+    if (emittedKeys.length >= 3) break;
+  }
+
+  if (!emittedKeys.length) {
+    return { text: "", emittedKeys: [], tokensSavedEst: 0 };
+  }
+  const text = lines.join("\n").slice(0, COMPACT_HINT_CHARS);
+  const tokensSavedEst = Math.min(900, emittedKeys.length * 250);
+  if (!meta.skipEvent) {
+    recordEvent({
+      ...meta,
+      repoId,
+      event: "code_hints",
+      latencyMs: Date.now() - t0,
+      tokensSavedEst,
+      detail: `${emittedKeys.length} hints (${text.length}ch)`,
+      ok: true,
+    });
+  }
+  return { text, emittedKeys, tokensSavedEst };
 }
