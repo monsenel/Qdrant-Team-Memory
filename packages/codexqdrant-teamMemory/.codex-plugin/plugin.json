@@ -1,6 +1,6 @@
 {
   "name": "codexqdrant-teammemory",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Self-contained Qdrant-backed persistent team memory, AST symbol search, token-saving hooks, and live telemetry/config Web UI for Codex.",
   "author": {
     "name": "Qdrant Team Memory"
