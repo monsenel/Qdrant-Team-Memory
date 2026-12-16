@@ -22,15 +22,20 @@ process.env.QDRANT_TEAM_MEMORY_CACHE_DIR = CACHE_DIR;
 
 const { builtinEmbed } = await import(path.join(AGY_ROOT, "core", "embedder.js"));
 const { chunkFile } = await import(path.join(AGY_ROOT, "core", "chunker.js"));
-const { addPolicyRule, isPathAllowed, loadConfig, saveConfig } = await import(
+const { addPolicyRule, clearSessionOverride, isPathAllowed, loadConfig, saveConfig, saveSessionOverride } = await import(
   path.join(AGY_ROOT, "core", "config.js")
 );
 const {
+  buildDeduplicatedHints,
   deleteMemory,
+  formatSessionBrief,
+  getRepoContext,
   getSymbol,
   indexFile,
   indexRepo,
+  isLowSignalPrompt,
   listMemories,
+  normalizePromptForRetrieval,
   recentMemories,
   saveMemory,
 } = await import(path.join(AGY_ROOT, "core", "store.js"));
@@ -135,6 +140,18 @@ function startMockQdrant() {
           const matches = body.filter.must.every((cond) => pt.payload?.[cond.key] === cond.match?.value);
           if (matches) col.points.delete(id);
         }
+      }
+      return reply(200, { result: { status: "completed" } });
+    }
+
+    const payloadMatch = url.pathname.match(/^\/collections\/([^/]+)\/points\/payload$/);
+    if (payloadMatch && method === "POST") {
+      const col = collections.get(decodeURIComponent(payloadMatch[1]));
+      if (!col) return reply(404, { status: { error: "Not found" } });
+      const patch = body.payload || {};
+      for (const id of body.points || []) {
+        const pt = col.points.get(String(id));
+        if (pt) pt.payload = { ...pt.payload, ...patch };
       }
       return reply(200, { result: { status: "completed" } });
     }
@@ -441,6 +458,90 @@ describe("core/store.js & core/qdrant.js", () => {
     assert.equal(res.status, 400);
     assert.match(res.message, /dimension mismatch/i);
   });
+
+  it("budgets compact session brief commits without starving handoff memory", () => {
+    const handoffText =
+      "Continuation of CoPartner remediation: aligned UI tests with workspace terminology, restored Chat optimistic send clear, fixed ModelPicker portal pointer events, and passed typecheck, arch, unit, delivery, and react gates.";
+    const brief = formatSessionBrief(
+      "local/bmad-manager-v2-b46c450d",
+      {
+        is_git: true,
+        branch: "code-review",
+        recent_commits: [
+          "437b6ab2 docs(evidence): record accepted Phase 8 limitation and update references",
+          "a929c7b8 feat(dashboard): supervise live executions across owned workspaces",
+          "05955ec8 feat(workspaces): add canonical workspace overview and telemetry",
+          "c2241edb docs(ui): finish workspace language and usability review for release",
+        ],
+      },
+      [{ id: "e23ba62c-808c-4444-8888-000000000001", kind: "handoff", content: handoffText }],
+      "",
+      false,
+      400
+    );
+    assert.ok(brief.length <= 400, `Expected <= 400 chars, got ${brief.length}`);
+    assert.ok(brief.includes("Active memories:"));
+    const memLine = brief.split("\n").find((l) => l.startsWith("- [handoff] (e23ba62c) ")) || "";
+    const contentOnly = memLine.replace(/^- \[handoff\] \(e23ba62c\) /, "");
+    assert.ok(contentOnly.length >= 100, `Handoff snippet too short (${contentOnly.length}): ${memLine}`);
+  });
+
+  it("auto-supersedes same-branch handoffs on saveMemory and keeps full handoff + timestamps in getRepoContext", async () => {
+    const colName = "handoff_supersede_col";
+    const repo = path.join(TMP, "handoff-repo");
+    fs.mkdirSync(repo, { recursive: true });
+    addPolicyRule(repo, false);
+    const cfg = { ...loadConfig(), memoryCollection: colName, embedDim: 64 };
+
+    const longBody1 = "First handoff state: " + "verified module A and updated tests. ".repeat(16);
+    const longBody2 = "Second handoff state: " + "completed module B and passed full suite. ".repeat(15);
+
+    const h1 = await saveMemory({ repoPath: repo, content: longBody1, kind: "handoff", branch: "feature-x" }, cfg);
+    const d1 = await saveMemory({ repoPath: repo, content: "Keep SQLite WAL enabled", kind: "decision", branch: "feature-x" }, cfg);
+    const hOther = await saveMemory({ repoPath: repo, content: "Other branch handoff", kind: "handoff", branch: "other-branch" }, cfg);
+    const h2 = await saveMemory({ repoPath: repo, content: longBody2, kind: "handoff", branch: "feature-x" }, cfg);
+
+    assert.equal(h2.superseded_handoffs, 1);
+    const pts = qdrant.collections.get(colName).points;
+    assert.equal(pts.get(h1.id).payload.active, false);
+    assert.equal(pts.get(h2.id).payload.active, true);
+    assert.equal(pts.get(d1.id).payload.active, true);
+    assert.equal(pts.get(hOther.id).payload.active, true);
+
+    const ctx = await getRepoContext(repo, cfg, { autoIndex: false });
+    const returnedH2 = ctx.memories.find((m) => m.id === h2.id.slice(0, 12));
+    assert.ok(returnedH2, "Expected newest handoff in getRepoContext");
+    assert.ok(returnedH2.content.length > 500, `Expected full handoff >500 chars, got ${returnedH2.content.length}`);
+    assert.ok(returnedH2.created_at && !Number.isNaN(Date.parse(returnedH2.created_at)));
+    assert.ok(returnedH2.updated_at && !Number.isNaN(Date.parse(returnedH2.updated_at)));
+  });
+
+  it("normalizes goal_round/system-reminder wrappers and suppresses low-signal continuation prompts", async () => {
+    const repo = path.join(TMP, "prompt-norm-repo");
+    fs.mkdirSync(repo, { recursive: true });
+    addPolicyRule(repo, false);
+    const f = path.join(repo, "auth.js");
+    fs.writeFileSync(f, "export function continueOldGoal() { return 1; }\n", "utf8");
+    const cfg = { ...loadConfig(), codeCollection: "prompt_norm_code", embedDim: 64 };
+    await indexRepo(repo, cfg);
+
+    assert.equal(isLowSignalPrompt("continue the current goal"), true);
+    const wrappedLow =
+      '<goal_round>\nObjective: "continue the current goal\\n\\n<system-reminder>\\n[team-memory] repo=x\\n</system-reminder>"\nRound: 1/256\nContinue working toward the objective.\n</goal_round>';
+    assert.equal(normalizePromptForRetrieval(wrappedLow), "continue the current goal");
+    assert.equal(isLowSignalPrompt(wrappedLow), true);
+    assert.equal(isLowSignalPrompt("/goal continue the current goal"), true);
+
+    const wrappedReal =
+      '<goal_round>\nObjective: "Fix token refresh race in auth.ts"\nRound: 1/10\n</goal_round>';
+    assert.equal(normalizePromptForRetrieval(wrappedReal), "Fix token refresh race in auth.ts");
+    assert.equal(isLowSignalPrompt(wrappedReal), false);
+
+    const h1 = await buildDeduplicatedHints(repo, "continue the current goal", [], cfg);
+    assert.equal(h1.text, "");
+    const h2 = await buildDeduplicatedHints(repo, wrappedLow, [], cfg);
+    assert.equal(h2.text, "");
+  });
 });
 
 describe("core/http-api.js", () => {
@@ -672,6 +773,14 @@ describe("Hooks, Telemetry, MCP & DSH Plugin", () => {
     assert.equal(emptyStep1.messages.length, 0);
 
     const humanMsg = { role: "user", content: [{ type: "text", text: "Please inspect fn0 and newlyAddedSymbol in big.js" }] };
+    // Unexpanded slash commands do not trigger brief or code hints, leaving briefSent false
+    const slashMsg = { role: "user", content: [{ type: "text", text: "/goal continue the current goal" }] };
+    const preSlash = await preStep(
+      { agent: { session: { id: "dsh-s3", cwd: allowedDir } }, step: 1, messages: [slashMsg] },
+      async () => ({ kind: "enter", messages: [slashMsg] })
+    );
+    assert.equal(preSlash.messages.length, 1);
+
     const pre1 = await preStep(
       { agent: { session: { id: "dsh-s3", cwd: allowedDir } }, step: 1, messages: [humanMsg] },
       async () => ({ kind: "enter", messages: [humanMsg] })
@@ -680,6 +789,21 @@ describe("Hooks, Telemetry, MCP & DSH Plugin", () => {
     const reminders = pre1.messages.slice(1);
     assert.ok(reminders.some((m) => m.source?.form === "brief" && m.content[0].text.includes("[team-memory] repo=")));
     assert.ok(reminders.every((m) => m.role === "user" && m.source?.kind === "dshqdrant-teamMemory"));
+
+    // <goal_round> continuation gets brief once on fresh session, without spurious code-hints
+    const goalRoundMsg = {
+      role: "user",
+      content: [{
+        type: "text",
+        text: '<goal_round>\nObjective: "continue the current goal"\nRound: 1/256\nContinue working.\n</goal_round>',
+      }],
+    };
+    const preGoal = await preStep(
+      { agent: { session: { id: "dsh-goal-s1", cwd: allowedDir } }, step: 1, messages: [goalRoundMsg] },
+      async () => ({ kind: "enter", messages: [goalRoundMsg] })
+    );
+    assert.ok(preGoal.messages.some((m) => m.source?.form === "brief"));
+    assert.equal(preGoal.messages.some((m) => m.source?.form === "code-hints"), false);
 
     // Verify handoff nudge fires at configured step threshold
     const prevCfg = loadConfig();
@@ -1023,6 +1147,7 @@ describe("Hooks, Telemetry, MCP & DSH Plugin", () => {
         assert.equal(explorationQuery("shell", { command }, dir), "");
       }
       const id = "oc-auto";
+      assert.equal(await prompt("oc-slash", "/goal continue the current goal"), "");
       const text = await prompt(id, query);
       assert.match(text, /auth.js:L12-16 \(expireSession\)/);
       assert.match(text, /UTC expiry/);
@@ -1405,5 +1530,112 @@ describe("Hooks, Telemetry, MCP & DSH Plugin", () => {
     assert.equal(afterUninst.mcp, undefined);
     assert.equal(afterUninst.hooks, undefined);
     assert.equal(fs.readFileSync(path.join(fakeZcode, "AGENTS.md"), "utf8").trim(), "# Existing ZCode Rules");
+  });
+
+  it("enforces per-session configurable rules and RTK toggles in OpenCode, DSH, and ZCode", async () => {
+    const prevCfg = loadConfig();
+    const { default: ocPlugin } = await import(
+      path.join(OPENCODE_ROOT, "plugin", "opencodeqdrant-teamMemory.js")
+    );
+    const dir = path.join(TMP, "multi-host-rules");
+    fs.mkdirSync(dir, { recursive: true });
+    addPolicyRule(dir, false);
+    const mediumFile = path.join(dir, "med650.js");
+    const hugeFile = path.join(dir, "huge4200.js");
+    fs.writeFileSync(mediumFile, Array.from({ length: 650 }, (_, i) => `export const m${i} = ${i};`).join("\n"), "utf8");
+    fs.writeFileSync(hugeFile, Array.from({ length: 4200 }, (_, i) => `export const h${i} = ${i};`).join("\n"), "utf8");
+
+    try {
+      saveConfig({
+        hooks: { ...prevCfg.hooks, readGuard: true, bashReadGuard: true, rtkRewrite: true, postEditIndex: false },
+        rules: { enabled: true, largeFileBlock: true, largeFileMaxLines: 400, duplicateReadBlock: true, duplicateWindowSteps: 48 },
+      });
+
+      // 1. OpenCode v2 hooks + _teamMemorySessionId injection on configure_team_memory
+      const ocHooks = {};
+      await ocPlugin.setup({
+        location: { directory: dir },
+        tool: { async hook(name, fn) { ocHooks[name] = fn; } },
+      });
+      const modCfgCall = { tool: "qdrant-teammemory_configure_team_memory", input: { scope: "session" }, sessionID: "oc-rule-a" };
+      await ocHooks["execute.before"](modCfgCall);
+      assert.equal(modCfgCall.input._teamMemorySessionId, "oc-rule-a");
+
+      saveSessionOverride({ platform: "opencode", sessionId: "oc-rule-a" }, { rules: { largeFileMaxLines: 4000 }, hooks: { rtkRewrite: false } });
+      await ocHooks["execute.before"]({ tool: "read", input: { filePath: mediumFile }, sessionID: "oc-rule-a" });
+      assert.throws(
+        () => ocHooks["execute.before"]({ tool: "read", input: { filePath: hugeFile }, sessionID: "oc-rule-a" }),
+        /4200 lines > 4000/
+      );
+      assert.throws(
+        () => ocHooks["execute.before"]({ tool: "read", input: { filePath: mediumFile }, sessionID: "oc-rule-b" }),
+        /650 lines > 400/
+      );
+      const verboseOut = Array.from({ length: 60 }, (_, i) => `✓ test_${i} passed`).join("\n") + "\nTests: 60 passed";
+      const evA = { tool: "bash", input: { command: "npx vitest run" }, sessionID: "oc-rule-a", status: "completed", result: { output: verboseOut } };
+      await ocHooks["execute.after"](evA);
+      assert.equal(evA.result.output, verboseOut);
+      const evB = { tool: "bash", input: { command: "npx vitest run" }, sessionID: "oc-rule-b", status: "completed", result: { output: verboseOut } };
+      await ocHooks["execute.after"](evB);
+      assert.notEqual(evB.result.output, verboseOut);
+
+      // 2. DSH team_memory_configure tool + per-session guard & RTK overrides
+      const tools = new Map();
+      const handlers = new Map();
+      let guardFn = null;
+      await applyDsh({
+        tools: {
+          register(t) { tools.set(t.name, t); },
+          guard(fn) { guardFn = fn; },
+        },
+        inject() {},
+        on(ev, fn) { handlers.set(ev, fn); },
+      });
+      const dshConfigTool = tools.get("team_memory_configure");
+      assert.ok(dshConfigTool, "team_memory_configure should be registered");
+      const cfgRes = await dshConfigTool.execute(
+        { scope: "session", large_file_max_lines: 4000, rtk_enabled: false },
+        { sessionId: "dsh-rule-a" }
+      );
+      assert.equal(cfgRes.effectiveConfig.rules.largeFileMaxLines, 4000);
+      assert.equal(cfgRes.effectiveConfig.hooks.rtkRewrite, false);
+
+      assert.equal(guardFn({ name: "read", arguments: { file_path: mediumFile }, agent: { session: { id: "dsh-rule-a", cwd: dir } } }), undefined);
+      const dshBlockA = guardFn({ name: "read", arguments: { file_path: hugeFile }, agent: { session: { id: "dsh-rule-a", cwd: dir } } });
+      assert.match(dshBlockA.reason, />4000/);
+      const dshBlockB = guardFn({ name: "read", arguments: { file_path: mediumFile }, agent: { session: { id: "dsh-rule-b", cwd: dir } } });
+      assert.match(dshBlockB.reason, />400/);
+
+      const postExec = handlers.get("tools/post-execute");
+      const dshPostA = await postExec(
+        { name: "bash", arguments: { command: "npx vitest run" }, agent: { session: { id: "dsh-rule-a", cwd: dir } } },
+        { content: [{ type: "text", text: verboseOut }] },
+        async () => ({ kind: "accept" })
+      );
+      assert.equal(dshPostA.content, undefined);
+
+      // 3. ZCode pre_tool_use respects per-session largeFileMaxLines
+      saveSessionOverride({ platform: "zcode", sessionId: "z-rule-a" }, { rules: { largeFileMaxLines: 4000 } });
+      const zA = spawnSync(process.execPath, [path.join(ZCODE_ROOT, "scripts", "pre_tool_use.mjs")], {
+        input: JSON.stringify({ session_id: "z-rule-a", cwd: dir, tool_name: "Read", tool_input: { file_path: mediumFile } }),
+        encoding: "utf8",
+        env: { ...process.env, QDRANT_TEAM_MEMORY_CONFIG_DIR: CFG_DIR, QDRANT_TEAM_MEMORY_CACHE_DIR: CACHE_DIR },
+      });
+      assert.equal(zA.status, 0);
+      assert.equal(zA.stdout.trim(), "");
+
+      const zB = spawnSync(process.execPath, [path.join(ZCODE_ROOT, "scripts", "pre_tool_use.mjs")], {
+        input: JSON.stringify({ session_id: "z-rule-b", cwd: dir, tool_name: "Read", tool_input: { file_path: mediumFile } }),
+        encoding: "utf8",
+        env: { ...process.env, QDRANT_TEAM_MEMORY_CONFIG_DIR: CFG_DIR, QDRANT_TEAM_MEMORY_CACHE_DIR: CACHE_DIR },
+      });
+      assert.equal(zB.status, 0);
+      assert.match(JSON.parse(zB.stdout).hookSpecificOutput.permissionDecisionReason, /650 lines > 400/);
+    } finally {
+      clearSessionOverride({ platform: "opencode", sessionId: "oc-rule-a" });
+      clearSessionOverride({ platform: "dsh", sessionId: "dsh-rule-a" });
+      clearSessionOverride({ platform: "zcode", sessionId: "z-rule-a" });
+      saveConfig(prevCfg);
+    }
   });
 });
