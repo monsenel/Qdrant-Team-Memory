@@ -430,10 +430,29 @@ window.__ModuleLoader__.load({
       const [overview, setOverview] = useState(null);
       const [telemetry, setTelemetry] = useState(null);
       const [cfgForm, setCfgForm] = useState(null);
+      const [configScope, setConfigScope] = useState('');
+      const [qsMaxLines, setQsMaxLines] = useState('400');
       const cfgDirtyRef = useRef(false);
       const updateCfgForm = useCallback((next) => {
         cfgDirtyRef.current = true;
         setCfgForm(next);
+      }, []);
+
+      const effectiveForScope = useCallback((ov, scopeKey) => {
+        const g = ov?.config || {};
+        const rec = scopeKey ? (ov?.sessionOverrides || {})[scopeKey] : null;
+        const o = rec?.overrides || {};
+        return {
+          cfg: {
+            ...g,
+            handoffNudgeSteps: o.handoffNudgeSteps ?? g.handoffNudgeSteps ?? 120,
+            rules: { ...(g.rules || {}), ...(o.rules || {}) },
+            hooks: { ...(g.hooks || {}), ...(o.hooks || {}) },
+            opencodeRetrieval: { ...(g.opencodeRetrieval || {}), ...(o.opencodeRetrieval || {}) },
+          },
+          overrides: o,
+          hasOverrides: Boolean(rec && o && Object.keys(o).length),
+        };
       }, []);
       const [tab, setTab] = useState(defaultTab || 'live');
       const [tabInit, setTabInit] = useState(Boolean(defaultTab));
@@ -483,9 +502,9 @@ window.__ModuleLoader__.load({
             if (hasCur) setSelectedSession(currentSessionKey);
           }
           if (!silent && !cfgDirtyRef.current) {
-            setCfgForm(ov.config);
+            setCfgForm(effectiveForScope(ov, configScope).cfg);
           } else {
-            setCfgForm((prev) => prev || ov.config);
+            setCfgForm((prev) => prev || effectiveForScope(ov, configScope).cfg);
           }
           setRawText(ov?.policy?.raw || '');
           if (!tabInit) {
@@ -495,7 +514,13 @@ window.__ModuleLoader__.load({
         } catch (err) {
           if (!silent) flashErr(err);
         }
-      }, [selectedSession, sessionUserPicked, currentSessionKey, flashErr, tabInit]);
+      }, [selectedSession, sessionUserPicked, currentSessionKey, flashErr, tabInit, configScope, effectiveForScope]);
+
+      useEffect(() => {
+        if (!overview || !selectedSession) return;
+        const eff = effectiveForScope(overview, selectedSession).cfg;
+        setQsMaxLines(String(eff?.rules?.largeFileMaxLines ?? 400));
+      }, [overview, selectedSession, effectiveForScope]);
 
       const loadMemories = useCallback(async (rid = repoFilter) => {
         try {
@@ -520,7 +545,17 @@ window.__ModuleLoader__.load({
       const rules = overview?.policy?.rules || [];
       const qdrantOk = overview?.health?.qdrant?.ok === true;
       const emb = overview?.health?.embedder || {};
-      const activeHooksCount = Object.values(overview?.config?.hooks || {}).filter(Boolean).length;
+      const hooksObj = overview?.config?.hooks || {};
+      const totalHooksCount = Math.max(1, Object.keys(hooksObj).length);
+      const activeHooksCount = Object.values(hooksObj).filter(Boolean).length;
+      const rulesEnabledGlobal = overview?.config?.rules?.enabled !== false;
+      const maxReadLabel = overview?.config?.rules?.largeFileBlock === false
+        ? 'Off'
+        : `${overview?.config?.rules?.largeFileMaxLines || 400}L`;
+      const knownSessions = overview?.knownSessions || [];
+      const sessOverridesMap = overview?.sessionOverrides || {};
+      const selSessScope = selectedSession ? effectiveForScope(overview, selectedSession) : null;
+      const cfgScopeData = effectiveForScope(overview, configScope);
 
       const telSummary = telemetry?.summary || {};
       const lifetime = telemetry?.lifetime || {};
@@ -534,7 +569,7 @@ window.__ModuleLoader__.load({
       const filteredEvents = useMemo(() => {
         const list = telemetry?.recentEvents || [];
         return list.filter((ev) => {
-          if (evFilter === 'guards') return ev.event.startsWith('read_guard') || ev.event === 'rtk_rewrite';
+          if (evFilter === 'guards') return ev.event.startsWith('read_guard') || ev.event.startsWith('bash_read_guard') || ev.event === 'rtk_rewrite' || ev.event === 'rtk_compress';
           if (evFilter === 'search') return ev.event === 'search_code' || ev.event === 'code_hints' || ev.event === 'get_symbol';
           if (evFilter === 'memory') return ev.event.includes('memory') || ev.event === 'session_start' || ev.event === 'get_repo_context';
           if (evFilter === 'index') return ev.event.startsWith('index_');
@@ -556,15 +591,75 @@ window.__ModuleLoader__.load({
         } catch (e) { setQdrantTestMsg(`Error: ${e.message}`); }
       }
 
+      function handleSelectConfigScope(nextScope) {
+        setConfigScope(nextScope || '');
+        cfgDirtyRef.current = false;
+        setCfgForm(effectiveForScope(overview, nextScope || '').cfg);
+      }
+
+      async function handleQuickSessionRule(sessionKey, patch) {
+        setBusy(true);
+        try {
+          await apiCall('/session-overrides', { method: 'PUT', body: { sessionKey, overrides: patch } });
+          flashOk('Updated session rules.');
+          await loadAll();
+        } catch (err) { flashErr(err); }
+        finally { setBusy(false); }
+      }
+
+      async function handleApplyQuickMaxLines(sessionKey) {
+        const val = Math.trunc(Number(qsMaxLines || 0));
+        if (!Number.isFinite(val) || val < 1 || val > 100000) {
+          flashErr(new Error('Max lines must be between 1 and 100000.'));
+          return;
+        }
+        await handleQuickSessionRule(sessionKey, { rules: { largeFileBlock: true, largeFileMaxLines: val } });
+      }
+
+      async function handleResetSessionOverrides(sessionKey) {
+        setBusy(true);
+        try {
+          await apiCall('/session-overrides/reset', { method: 'POST', body: { sessionKey } });
+          cfgDirtyRef.current = false;
+          flashOk('Session reset to global defaults.');
+          await loadAll();
+        } catch (err) { flashErr(err); }
+        finally { setBusy(false); }
+      }
+
       async function handleSaveConfig(e) {
         e?.preventDefault();
         if (!cfgForm) return;
         setBusy(true);
         try {
+          if (configScope) {
+            const g = overview?.config || {};
+            const ovPatch = {};
+            const hns = Number(cfgForm.handoffNudgeSteps || 120);
+            if (hns !== (g.handoffNudgeSteps ?? 120)) ovPatch.handoffNudgeSteps = hns;
+            const rDiff = {};
+            for (const [k, v] of Object.entries(cfgForm.rules || {})) {
+              if (v !== (g.rules || {})[k]) rDiff[k] = v;
+            }
+            if (Object.keys(rDiff).length) ovPatch.rules = rDiff;
+            const hDiff = {};
+            for (const [k, v] of Object.entries(cfgForm.hooks || {})) {
+              if (Boolean(v) !== Boolean((g.hooks || {})[k])) hDiff[k] = Boolean(v);
+            }
+            if (Object.keys(hDiff).length) ovPatch.hooks = hDiff;
+            await apiCall('/session-overrides', {
+              method: 'PUT',
+              body: { sessionKey: configScope, overrides: ovPatch, replace: true },
+            });
+            cfgDirtyRef.current = false;
+            flashOk(Object.keys(ovPatch).length ? 'Session overrides saved.' : 'Session matches global defaults (overrides cleared).');
+            await loadAll();
+            return;
+          }
           const saved = await apiCall('/config', { method: 'PUT', body: cfgForm });
           cfgDirtyRef.current = false;
           setCfgForm(saved.config);
-          flashOk('Configuration saved. Hooks & tools now use your updated Qdrant settings.');
+          flashOk('Configuration saved. Hooks & tools now use your updated settings.');
           await loadAll();
         } catch (err) { flashErr(err); }
         finally { setBusy(false); }
@@ -748,8 +843,9 @@ window.__ModuleLoader__.load({
           { className: 'dqtm-pills' },
           h(Pill, { label: `Qdrant: ${overview?.config?.qdrantUrl || '...'} (${qdrantOk ? 'Connected' : 'Offline'})`, state: qdrantOk ? 'ok' : 'bad' }),
           h(Pill, { label: `Embedder: ${emb.activeProvider || emb.provider || 'auto'} (${emb.model || '...'})`, state: emb.ok ? 'ok' : 'warn' }),
-          h(Pill, { label: `Hooks: ${activeHooksCount} / 5 enabled`, state: 'ok' }),
-          h(Pill, { label: `Tracked Sessions: ${sessions.length}`, state: 'ok' })
+          h(Pill, { label: rulesEnabledGlobal ? `Hooks: ${activeHooksCount} / ${totalHooksCount} · Max Read: ${maxReadLabel}` : 'Rules: Paused globally', state: rulesEnabledGlobal ? 'ok' : 'bad' }),
+          Object.keys(sessOverridesMap).length ? h(Pill, { label: `${Object.keys(sessOverridesMap).length} session override${Object.keys(sessOverridesMap).length === 1 ? '' : 's'}`, state: 'warn' }) : null,
+          h(Pill, { label: `Tracked Sessions: ${Math.max(sessions.length, knownSessions.length)}`, state: 'ok' })
         ),
 
         overview && !qdrantOk
@@ -805,7 +901,7 @@ window.__ModuleLoader__.load({
                       h('span', { className: 'dqtm-mono' }, `${fmtTok(curSessionObj?.tokensSavedEst || 0)} tok`)
                     )
                   : null,
-                sessions.slice(0, 8).map((s) =>
+                (knownSessions.length ? knownSessions : sessions).slice(0, 8).map((s) =>
                   h(
                     'button',
                     {
@@ -820,11 +916,40 @@ window.__ModuleLoader__.load({
                     h('span', { className: `dqtm-dot ${s.active ? 'ok' : 'warn'}` }),
                     h('span', { className: `dqtm-pbadge ${s.platform}` }, s.platform),
                     h('span', { className: 'dqtm-mono' }, String(s.sessionId).slice(0, 12)),
-                    h('span', { className: 'dqtm-muted' }, `· ${fmtTok(s.tokensSavedEst)} saved`)
+                    h('span', { className: 'dqtm-muted' }, `· ${fmtTok(s.tokensSavedEst)} saved${s.hasOverrides ? ' · custom' : ''}`)
                   )
                 ),
                 h('button', { className: 'dqtm-btn', style: { marginLeft: 'auto' }, onClick: handleResetTelemetry, disabled: busy }, 'Reset Stats')
               ),
+
+              selectedSession && selSessScope
+                ? h(
+                    'div',
+                    { className: 'dqtm-card' },
+                    h(
+                      'div',
+                      { className: 'dqtm-card-title' },
+                      h('span', null, `Session Rules (Quick Overrides) · ${selectedSession}`),
+                      h('span', { className: `dqtm-badge ${selSessScope.hasOverrides ? 'kind' : 'allow'}` }, selSessScope.hasOverrides ? 'Custom Session Rules' : 'Using Global Defaults')
+                    ),
+                    h(
+                      'div',
+                      { className: 'dqtm-row' },
+                      h('label', { className: 'dqtm-chk' }, h('input', { type: 'checkbox', checked: selSessScope.cfg?.rules?.enabled !== false, onChange: (e) => handleQuickSessionRule(selectedSession, { rules: { enabled: e.target.checked } }) }), 'Rules Active'),
+                      h('label', { className: 'dqtm-chk' }, h('input', { type: 'checkbox', checked: Boolean(selSessScope.cfg?.hooks?.rtkRewrite), onChange: (e) => handleQuickSessionRule(selectedSession, { hooks: { rtkRewrite: e.target.checked } }) }), 'RTK / Compression'),
+                      h('label', { className: 'dqtm-chk' }, h('input', { type: 'checkbox', checked: selSessScope.cfg?.rules?.largeFileBlock !== false, onChange: (e) => handleQuickSessionRule(selectedSession, { rules: { largeFileBlock: e.target.checked } }) }), 'Large-File Block'),
+                      h('label', { className: 'dqtm-chk' }, h('input', { type: 'checkbox', checked: selSessScope.cfg?.rules?.duplicateReadBlock !== false, onChange: (e) => handleQuickSessionRule(selectedSession, { rules: { duplicateReadBlock: e.target.checked } }) }), 'Duplicate-Read Block'),
+                      h('label', { className: 'dqtm-chk' }, h('input', { type: 'checkbox', checked: Boolean(selSessScope.cfg?.hooks?.bashReadGuard), onChange: (e) => handleQuickSessionRule(selectedSession, { hooks: { bashReadGuard: e.target.checked } }) }), 'Bash Read Guard'),
+                      h('label', { className: 'dqtm-row', style: { gap: '6px' } },
+                        h('span', { className: 'dqtm-muted' }, 'Max Lines'),
+                        h('input', { className: 'dqtm-input', type: 'number', min: 1, max: 100000, style: { width: '92px' }, value: qsMaxLines, onChange: (e) => setQsMaxLines(e.target.value) }),
+                        h('button', { type: 'button', className: 'dqtm-btn', disabled: busy, onClick: () => handleApplyQuickMaxLines(selectedSession) }, 'Apply')
+                      ),
+                      selSessScope.hasOverrides ? h('button', { type: 'button', className: 'dqtm-btn warn', disabled: busy, onClick: () => handleResetSessionOverrides(selectedSession) }, 'Reset to Global') : null,
+                      h('button', { type: 'button', className: 'dqtm-btn', style: { marginLeft: 'auto' }, onClick: () => { handleSelectConfigScope(selectedSession); setTab('config'); } }, 'All Rules…')
+                    )
+                  )
+                : null,
 
               h(
                 'div',
@@ -1047,32 +1172,114 @@ window.__ModuleLoader__.load({
               h(
                 'div',
                 { className: 'dqtm-card' },
-                h('div', { className: 'dqtm-card-title' }, h('span', null, 'Qdrant Connection'), h('span', { className: 'dqtm-muted dqtm-mono' }, overview?.configPath || '')),
+                h('div', { className: 'dqtm-card-title' }, h('span', null, 'Configuration Scope'), h('span', { className: 'dqtm-muted dqtm-mono' }, configScope || (overview?.configPath || ''))),
                 h(
                   'div',
-                  { className: 'dqtm-grid' },
-                  h('label', { className: 'dqtm-field' }, 'Qdrant URL', h('input', { className: 'dqtm-input dqtm-mono', value: cfgForm.qdrantUrl, onChange: (e) => updateCfgForm({ ...cfgForm, qdrantUrl: e.target.value }) })),
-                  h('label', { className: 'dqtm-field' }, 'Qdrant API Key (optional)', h('input', { className: 'dqtm-input dqtm-mono', type: 'password', value: cfgForm.qdrantApiKey, onChange: (e) => updateCfgForm({ ...cfgForm, qdrantApiKey: e.target.value }) })),
-                  h('label', { className: 'dqtm-field' }, 'Code Collection', h('input', { className: 'dqtm-input dqtm-mono', value: cfgForm.codeCollection, onChange: (e) => updateCfgForm({ ...cfgForm, codeCollection: e.target.value }) })),
-                  h('label', { className: 'dqtm-field' }, 'Memory Collection', h('input', { className: 'dqtm-input dqtm-mono', value: cfgForm.memoryCollection, onChange: (e) => updateCfgForm({ ...cfgForm, memoryCollection: e.target.value }) })),
-                  h('label', { className: 'dqtm-field' }, 'Config UI Port', h('input', { className: 'dqtm-input', type: 'number', min: 1024, max: 65535, value: cfgForm.configUiPort ?? 8769, onChange: (e) => updateCfgForm({ ...cfgForm, configUiPort: Number(e.target.value) || 8769 }) }))
+                  { className: 'dqtm-row' },
+                  h(
+                    'select',
+                    { className: 'dqtm-select dqtm-grow', value: configScope, onChange: (e) => handleSelectConfigScope(e.target.value) },
+                    h('option', { value: '' }, 'Global (Whole Plugin Defaults)'),
+                    currentSessionKey && !knownSessions.some((s) => s.key === currentSessionKey)
+                      ? h('option', { value: currentSessionKey }, `This Chat (${currentSessionKey})${sessOverridesMap[currentSessionKey] ? ' (overridden)' : ''}`)
+                      : null,
+                    knownSessions.map((s) =>
+                      h('option', { key: s.key, value: s.key }, `${s.platform} · ${String(s.sessionId).slice(0, 24)}${s.hasOverrides ? ' (overridden)' : ''}`)
+                    )
+                  ),
+                  configScope && cfgScopeData.hasOverrides
+                    ? h('button', { type: 'button', className: 'dqtm-btn warn', disabled: busy, onClick: () => handleResetSessionOverrides(configScope) }, 'Reset Session to Global')
+                    : null
                 ),
-                h('div', { className: 'dqtm-row', style: { marginTop: '12px' } }, h('button', { type: 'button', className: 'dqtm-btn', onClick: handleTestQdrant }, 'Test Connection'), qdrantTestMsg ? h('span', { className: 'dqtm-muted dqtm-mono' }, qdrantTestMsg) : null)
+                configScope
+                  ? h('div', { className: 'dqtm-muted', style: { marginTop: '8px' } }, 'Editing per-session overrides. Fields matching Global automatically clear their override.')
+                  : null
               ),
+              !configScope
+                ? h(
+                    'div',
+                    null,
+                    h(
+                      'div',
+                      { className: 'dqtm-card' },
+                      h('div', { className: 'dqtm-card-title' }, h('span', null, 'Qdrant Connection'), h('span', { className: 'dqtm-muted dqtm-mono' }, overview?.configPath || '')),
+                      h(
+                        'div',
+                        { className: 'dqtm-grid' },
+                        h('label', { className: 'dqtm-field' }, 'Qdrant URL', h('input', { className: 'dqtm-input dqtm-mono', value: cfgForm.qdrantUrl, onChange: (e) => updateCfgForm({ ...cfgForm, qdrantUrl: e.target.value }) })),
+                        h('label', { className: 'dqtm-field' }, 'Qdrant API Key (optional)', h('input', { className: 'dqtm-input dqtm-mono', type: 'password', value: cfgForm.qdrantApiKey, onChange: (e) => updateCfgForm({ ...cfgForm, qdrantApiKey: e.target.value }) })),
+                        h('label', { className: 'dqtm-field' }, 'Code Collection', h('input', { className: 'dqtm-input dqtm-mono', value: cfgForm.codeCollection, onChange: (e) => updateCfgForm({ ...cfgForm, codeCollection: e.target.value }) })),
+                        h('label', { className: 'dqtm-field' }, 'Memory Collection', h('input', { className: 'dqtm-input dqtm-mono', value: cfgForm.memoryCollection, onChange: (e) => updateCfgForm({ ...cfgForm, memoryCollection: e.target.value }) })),
+                        h('label', { className: 'dqtm-field' }, 'Config UI Port', h('input', { className: 'dqtm-input', type: 'number', min: 1024, max: 65535, value: cfgForm.configUiPort ?? 8769, onChange: (e) => updateCfgForm({ ...cfgForm, configUiPort: Number(e.target.value) || 8769 }) }))
+                      ),
+                      h('div', { className: 'dqtm-row', style: { marginTop: '12px' } }, h('button', { type: 'button', className: 'dqtm-btn', onClick: handleTestQdrant }, 'Test Connection'), qdrantTestMsg ? h('span', { className: 'dqtm-muted dqtm-mono' }, qdrantTestMsg) : null)
+                    ),
+                    h(
+                      'div',
+                      { className: 'dqtm-card' },
+                      h('div', { className: 'dqtm-card-title' }, h('span', null, 'Embedding Backend')),
+                      h(
+                        'div',
+                        { className: 'dqtm-grid' },
+                        h('label', { className: 'dqtm-field' }, 'Provider', h('select', { className: 'dqtm-select', value: cfgForm.embedProvider, onChange: (e) => updateCfgForm({ ...cfgForm, embedProvider: e.target.value }) }, ['auto', 'ollama', 'openai', 'builtin'].map((p) => h('option', { key: p, value: p }, p)))),
+                        h('label', { className: 'dqtm-field' }, 'Vector Dim', h('input', { className: 'dqtm-input', type: 'number', value: cfgForm.embedDim, onChange: (e) => updateCfgForm({ ...cfgForm, embedDim: Number(e.target.value) || 1024 }) })),
+                        h('label', { className: 'dqtm-field' }, 'Ollama URL', h('input', { className: 'dqtm-input dqtm-mono', value: cfgForm.ollamaUrl, onChange: (e) => updateCfgForm({ ...cfgForm, ollamaUrl: e.target.value }) })),
+                        h('label', { className: 'dqtm-field' }, 'Ollama Model', h('input', { className: 'dqtm-input dqtm-mono', value: cfgForm.ollamaModel, onChange: (e) => updateCfgForm({ ...cfgForm, ollamaModel: e.target.value }) })),
+                        h('label', { className: 'dqtm-field' }, 'OpenAI-Compat Base URL', h('input', { className: 'dqtm-input dqtm-mono', placeholder: 'https://api.openai.com/v1', value: cfgForm.openaiBaseUrl, onChange: (e) => updateCfgForm({ ...cfgForm, openaiBaseUrl: e.target.value }) })),
+                        h('label', { className: 'dqtm-field' }, 'OpenAI-Compat Model', h('input', { className: 'dqtm-input dqtm-mono', value: cfgForm.openaiModel, onChange: (e) => updateCfgForm({ ...cfgForm, openaiModel: e.target.value }) })),
+                        h('label', { className: 'dqtm-field' }, 'OpenAI-Compat API Key', h('input', { className: 'dqtm-input dqtm-mono', type: 'password', value: cfgForm.openaiApiKey, onChange: (e) => updateCfgForm({ ...cfgForm, openaiApiKey: e.target.value }) }))
+                      )
+                    )
+                  )
+                : null,
               h(
                 'div',
                 { className: 'dqtm-card' },
-                h('div', { className: 'dqtm-card-title' }, h('span', null, 'Embedding Backend')),
+                h('div', { className: 'dqtm-card-title' }, h('span', null, 'Rules & Guard Thresholds')),
+                h(
+                  'div',
+                  { className: 'dqtm-row', style: { marginBottom: '12px' } },
+                  [
+                    ['enabled', 'Enable All Rules & Hooks'],
+                    ['largeFileBlock', 'Large-File Block'],
+                    ['duplicateReadBlock', 'Duplicate-Read Block'],
+                  ].map(([k, lbl]) =>
+                    h(
+                      'label',
+                      { key: k, className: 'dqtm-chk' },
+                      h('input', {
+                        type: 'checkbox',
+                        checked: cfgForm.rules?.[k] !== false,
+                        onChange: (e) => updateCfgForm({ ...cfgForm, rules: { ...(cfgForm.rules || {}), [k]: e.target.checked } }),
+                      }),
+                      lbl,
+                      configScope && cfgScopeData.overrides?.rules && k in cfgScopeData.overrides.rules
+                        ? h('span', { className: 'dqtm-badge kind' }, 'session')
+                        : null
+                    )
+                  )
+                ),
                 h(
                   'div',
                   { className: 'dqtm-grid' },
-                  h('label', { className: 'dqtm-field' }, 'Provider', h('select', { className: 'dqtm-select', value: cfgForm.embedProvider, onChange: (e) => updateCfgForm({ ...cfgForm, embedProvider: e.target.value }) }, ['auto', 'ollama', 'openai', 'builtin'].map((p) => h('option', { key: p, value: p }, p)))),
-                  h('label', { className: 'dqtm-field' }, 'Vector Dim', h('input', { className: 'dqtm-input', type: 'number', value: cfgForm.embedDim, onChange: (e) => updateCfgForm({ ...cfgForm, embedDim: Number(e.target.value) || 1024 }) })),
-                  h('label', { className: 'dqtm-field' }, 'Ollama URL', h('input', { className: 'dqtm-input dqtm-mono', value: cfgForm.ollamaUrl, onChange: (e) => updateCfgForm({ ...cfgForm, ollamaUrl: e.target.value }) })),
-                  h('label', { className: 'dqtm-field' }, 'Ollama Model', h('input', { className: 'dqtm-input dqtm-mono', value: cfgForm.ollamaModel, onChange: (e) => updateCfgForm({ ...cfgForm, ollamaModel: e.target.value }) })),
-                  h('label', { className: 'dqtm-field' }, 'OpenAI-Compat Base URL', h('input', { className: 'dqtm-input dqtm-mono', placeholder: 'https://api.openai.com/v1', value: cfgForm.openaiBaseUrl, onChange: (e) => updateCfgForm({ ...cfgForm, openaiBaseUrl: e.target.value }) })),
-                  h('label', { className: 'dqtm-field' }, 'OpenAI-Compat Model', h('input', { className: 'dqtm-input dqtm-mono', value: cfgForm.openaiModel, onChange: (e) => updateCfgForm({ ...cfgForm, openaiModel: e.target.value }) })),
-                  h('label', { className: 'dqtm-field' }, 'OpenAI-Compat API Key', h('input', { className: 'dqtm-input dqtm-mono', type: 'password', value: cfgForm.openaiApiKey, onChange: (e) => updateCfgForm({ ...cfgForm, openaiApiKey: e.target.value }) }))
+                  h(
+                    'label',
+                    { className: 'dqtm-field' },
+                    h('span', null, 'Large-File Max Lines', configScope && cfgScopeData.overrides?.rules && 'largeFileMaxLines' in cfgScopeData.overrides.rules ? h('span', { className: 'dqtm-badge kind', style: { marginLeft: '6px' } }, 'session') : null),
+                    h('input', { className: 'dqtm-input', type: 'number', min: 1, max: 100000, value: cfgForm.rules?.largeFileMaxLines ?? 400, onChange: (e) => updateCfgForm({ ...cfgForm, rules: { ...(cfgForm.rules || {}), largeFileMaxLines: Number(e.target.value) || 400 } }) })
+                  ),
+                  h(
+                    'label',
+                    { className: 'dqtm-field' },
+                    h('span', null, 'Duplicate Window (steps)', configScope && cfgScopeData.overrides?.rules && 'duplicateWindowSteps' in cfgScopeData.overrides.rules ? h('span', { className: 'dqtm-badge kind', style: { marginLeft: '6px' } }, 'session') : null),
+                    h('input', { className: 'dqtm-input', type: 'number', min: 1, max: 1000, value: cfgForm.rules?.duplicateWindowSteps ?? 48, onChange: (e) => updateCfgForm({ ...cfgForm, rules: { ...(cfgForm.rules || {}), duplicateWindowSteps: Number(e.target.value) || 48 } }) })
+                  ),
+                  h(
+                    'label',
+                    { className: 'dqtm-field' },
+                    h('span', null, 'Handoff Nudge Interval (steps)', configScope && cfgScopeData.overrides?.handoffNudgeSteps !== undefined ? h('span', { className: 'dqtm-badge kind', style: { marginLeft: '6px' } }, 'session') : null),
+                    h('input', { className: 'dqtm-input', type: 'number', min: 10, max: 5000, value: cfgForm.handoffNudgeSteps ?? 120, onChange: (e) => updateCfgForm({ ...cfgForm, handoffNudgeSteps: Number(e.target.value) || 120 }) })
+                  )
                 )
               ),
               h(
@@ -1084,8 +1291,12 @@ window.__ModuleLoader__.load({
                   { className: 'dqtm-row' },
                   [
                     ['sessionBrief', 'Prompt Instructions & Brief'],
-                    ['readGuard', 'Duplicate & Large-File Read Guard'],
+                    ['codeHints', 'Code Hints'],
+                    ['readGuard', 'Read Guard (Master)'],
+                    ['bashReadGuard', 'Bash File-Read Guard'],
+                    ['rtkRewrite', 'RTK / Output Compression'],
                     ['postEditIndex', 'Auto-Index on Edit/Write'],
+                    ['handoffNudge', 'Long-Session Handoff Nudge'],
                   ].map(([k, lbl]) =>
                     h(
                       'label',
@@ -1095,11 +1306,14 @@ window.__ModuleLoader__.load({
                         checked: Boolean(cfgForm.hooks?.[k]),
                         onChange: (e) => updateCfgForm({ ...cfgForm, hooks: { ...cfgForm.hooks, [k]: e.target.checked } }),
                       }),
-                      lbl
+                      lbl,
+                      configScope && cfgScopeData.overrides?.hooks && k in cfgScopeData.overrides.hooks
+                        ? h('span', { className: 'dqtm-badge kind' }, 'session')
+                        : null
                     )
                   )
                 ),
-                h('div', { className: 'dqtm-row', style: { marginTop: '14px', justifyContent: 'flex-end' } }, h('button', { type: 'submit', className: 'dqtm-btn primary', disabled: busy }, 'Save Configuration'))
+                h('div', { className: 'dqtm-row', style: { marginTop: '14px', justifyContent: 'flex-end' } }, h('button', { type: 'submit', className: 'dqtm-btn primary', disabled: busy }, configScope ? 'Save Session Overrides' : 'Save Configuration'))
               )
             )
           : null,

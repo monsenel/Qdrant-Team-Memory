@@ -4,12 +4,26 @@ import path from "node:path";
 
 import { compressCommandOutput, bashReadGuardPaths } from "./core/compressor.js";
 import { buildFileSkeleton } from "./core/chunker.js";
-import { ensureDefaultConfigExists, expandUser, isPathAllowed, loadConfig } from "./core/config.js";
+import {
+  CONFIGURE_TOOL_PROPERTIES,
+  applyConfigureArgs,
+  areRulesEnabled,
+  ensureDefaultConfigExists,
+  expandUser,
+  getConfigPath,
+  getReadGuardPolicy,
+  isPathAllowed,
+  loadConfig,
+  loadEffectiveConfig,
+  shouldRunHook,
+  touchActiveSession,
+} from "./core/config.js";
 import { createApiHandler } from "./core/http-api.js";
 import {
   buildCompactBrief,
   buildDeduplicatedHints,
   computeRepoId,
+  getHealth,
   getRepoContext,
   getSymbol,
   indexFile,
@@ -18,6 +32,7 @@ import {
   saveMemory,
   searchCode,
   searchMemory,
+  testQdrantConnection,
 } from "./core/store.js";
 import { recordEvent } from "./core/telemetry.js";
 
@@ -25,8 +40,6 @@ export const name = "dshqdrant-teamMemory";
 export const inject = ["tools"];
 
 const API_PREFIX = "/api/dshqdrant-teammemory";
-const READ_WINDOW = 48;
-const LARGE_LINE_THRESHOLD = 400;
 
 function toLosslessJson(value) {
   return JSON.parse(JSON.stringify(value ?? {}));
@@ -187,6 +200,46 @@ export function apply(ctx) {
           meta
         ),
     }),
+    makeTool({
+      toolName: "team_memory_configure",
+      description:
+        "Inspect or update Qdrant / embedding settings, hook toggles, and rule thresholds (e.g. large_file_max_lines, rtk_enabled, rules_enabled) globally or for the current session.",
+      parameters: {
+        type: "object",
+        properties: CONFIGURE_TOOL_PROPERTIES,
+      },
+      concurrencySafe: false,
+      run: async (args, meta) => {
+        const cfg = loadConfig();
+        if (args.test_only) {
+          const tested = await testQdrantConnection(args.qdrant_url || cfg.qdrantUrl, args.qdrant_api_key);
+          return { configPath: getConfigPath(), ...tested };
+        }
+        const applied = applyConfigureArgs(args, {
+          platform: "dsh",
+          detectedSessionId: meta.sessionId,
+          sessionIdSource: "session",
+        });
+        if (applied.error) return applied;
+        const updated = applied.globalConfig;
+        const health = await getHealth(updated);
+        const mask = (c) => ({
+          ...c,
+          qdrantApiKey: c.qdrantApiKey ? "***" : "",
+          openaiApiKey: c.openaiApiKey ? "***" : "",
+        });
+        return {
+          configPath: getConfigPath(),
+          scope: applied.scope,
+          ...(applied.sessionKey ? { sessionKey: applied.sessionKey, sessionId: applied.sessionId, sessionIdSource: applied.sessionIdSource } : {}),
+          ...(applied.reset ? { reset: true } : {}),
+          sessionOverrides: applied.sessionOverrides,
+          config: mask(updated),
+          effectiveConfig: mask(applied.effectiveConfig),
+          health,
+        };
+      },
+    }),
   ];
 
   for (const toolDef of tools) {
@@ -205,7 +258,7 @@ export function apply(ctx) {
       interpolate: false,
       text: () => {
         const cfg = loadConfig();
-        if (!cfg.hooks.sessionBrief) return "";
+        if (!shouldRunHook(cfg, "sessionBrief")) return "";
         return [
           "[dshqdrant-teamMemory]",
           "- Prefer `team_memory_search_code` + `team_memory_get_symbol` (or bounded `read`) over `bash` `cat`/`sed`/`grep` on code files.",
@@ -221,8 +274,9 @@ export function apply(ctx) {
   const sessionReads = new Map();
   ctx.tools.guard((execution) => {
     try {
-      const cfg = loadConfig();
-      if (!cfg.hooks.readGuard) return undefined;
+      const sessKey = String(execution?.agent?.session?.id || execution?.sessionId || "dsh-session");
+      touchActiveSession("dsh", sessKey);
+      const cfg = loadEffectiveConfig({ platform: "dsh", sessionId: sessKey });
 
       const toolName = String(execution?.name || "");
       const args = execution?.arguments || execution?.args || {};
@@ -239,6 +293,8 @@ export function apply(ctx) {
       let isBash = false;
 
       if (toolName === "read") {
+        const rg = getReadGuardPolicy(cfg, { isBash: false });
+        if (!rg.active) return undefined;
         const rawPath = String(args.file_path || args.path || "").trim();
         if (!rawPath) return undefined;
         const expanded = expandUser(rawPath);
@@ -246,7 +302,9 @@ export function apply(ctx) {
         const offset = args.offset;
         const limit = args.limit;
         isBounded = offset !== undefined && limit !== undefined && Number(limit) > 0;
-      } else if (toolName === "bash" && cfg.hooks.bashReadGuard) {
+      } else if (toolName === "bash") {
+        const rg = getReadGuardPolicy(cfg, { isBash: true });
+        if (!rg.active) return undefined;
         const cmd = String(args.command || args.cmd || "").trim();
         paths = bashReadGuardPaths(cmd, baseCwd);
         isBash = true;
@@ -254,8 +312,8 @@ export function apply(ctx) {
         return undefined;
       }
 
-      if (!paths.length) return undefined;
-      const sessKey = String(execution?.agent?.session?.id || execution?.sessionId || "dsh-session");
+      const rg = getReadGuardPolicy(cfg, { isBash });
+      if (!rg.active || !paths.length) return undefined;
       let st = sessionReads.get(sessKey);
       if (!st) {
         if (sessionReads.size >= 50) {
@@ -278,7 +336,7 @@ export function apply(ctx) {
           const repoId = computeRepoId(resolveRepoRoot(workspaceHint || path.dirname(filePath)));
           const stat = fs.statSync(filePath);
           const prev = st.reads.get(filePath);
-          if (prev && prev.sha1 === sha1 && st.step - prev.step <= READ_WINDOW) {
+          if (rg.duplicateReadBlock && prev && prev.sha1 === sha1 && st.step - prev.step <= rg.duplicateWindowSteps) {
             st.reads.delete(filePath);
             recordEvent({
               platform: "dsh",
@@ -295,12 +353,12 @@ export function apply(ctx) {
             };
           }
 
-          if (stat.isFile() && stat.size <= 512_000) {
+          if (rg.largeFileBlock && stat.isFile() && stat.size <= 2 * 1024 * 1024) {
             const raw = fs.readFileSync(filePath);
             if (!raw.subarray(0, 4096).includes(0)) {
               const text = raw.toString("utf8");
               const lineCount = text.split(/\r?\n/).length;
-              if (lineCount > LARGE_LINE_THRESHOLD) {
+              if (lineCount > rg.largeFileMaxLines) {
                 const warnKey = `${filePath}:${sha1}`;
                 if (!st.largeWarned.has(warnKey)) {
                   st.largeWarned.add(warnKey);
@@ -323,7 +381,7 @@ export function apply(ctx) {
                     ok: true,
                   });
                   return {
-                    reason: `File ${path.basename(filePath)} has ${lineCount} lines (>400). Use team_memory_get_symbol or bounded read/sed instead, or retry once if a full read is strictly required.\n${skel}`,
+                    reason: `File ${path.basename(filePath)} has ${lineCount} lines (>${rg.largeFileMaxLines}). Use team_memory_get_symbol or bounded read/sed instead, or retry once if a full read is strictly required.\n${skel}`,
                   };
                 }
               }
@@ -349,7 +407,8 @@ export function apply(ctx) {
   ctx.on("tools/post-execute", async (execution, result, next) => {
     const decision = await next();
     try {
-      const cfg = loadConfig();
+      const meta = sessionMeta(execution);
+      const cfg = loadEffectiveConfig({ platform: "dsh", sessionId: meta.sessionId });
       const toolName = String(execution?.name || "");
       const args = execution?.arguments || execution?.args || {};
       const cwd = String(
@@ -358,9 +417,8 @@ export function apply(ctx) {
           execution?.workspace ||
           ""
       ).trim();
-      const meta = sessionMeta(execution);
 
-      if (cfg.hooks.postEditIndex && (toolName === "edit" || toolName === "write")) {
+      if (shouldRunHook(cfg, "postEditIndex") && (toolName === "edit" || toolName === "write")) {
         const rawPath = String(args.file_path || args.path || "").trim();
         if (rawPath) {
           const expanded = expandUser(rawPath);
@@ -375,7 +433,7 @@ export function apply(ctx) {
       }
 
       if (
-        cfg.hooks.rtkRewrite &&
+        shouldRunHook(cfg, "rtkRewrite") &&
         decision?.kind !== "block" &&
         (toolName === "bash" || toolName === "job_output")
       ) {
@@ -443,6 +501,7 @@ export function apply(ctx) {
     for (let i = messages.length - 1; i >= 0; i--) {
       const m = messages[i];
       if (!m || m.source?.kind === "dshqdrant-teamMemory") continue;
+      if (m.role && m.role !== "user") continue;
       if (Array.isArray(m.content)) {
         const joined = m.content
           .filter((c) => c && c.type === "text" && typeof c.text === "string")
@@ -465,8 +524,10 @@ export function apply(ctx) {
         const baseMessages = Array.isArray(decision.messages) ? decision.messages : [];
         if (step === 1 && baseMessages.length === 0) return decision;
 
-        const cfg = loadConfig();
         const sessId = String(agent?.session?.id || "dsh-session");
+        touchActiveSession("dsh", sessId);
+        const cfg = loadEffectiveConfig({ platform: "dsh", sessionId: sessId });
+        if (!areRulesEnabled(cfg)) return decision;
         let st = sessionPreStepState.get(sessId);
         if (!st) {
           if (sessionPreStepState.size >= 50) {
@@ -481,9 +542,11 @@ export function apply(ctx) {
         const cwd = String(agent?.session?.cwd || "").trim();
         const meta = { platform: "dsh", sessionId: sessId };
         const additions = [];
+        const promptText = extractLatestPromptText(baseMessages);
+        const isSlashCommand = promptText.trim().startsWith("/");
 
-        if (cwd && fs.existsSync(cwd)) {
-          if (cfg.hooks.sessionBrief && !st.briefSent) {
+        if (cwd && fs.existsSync(cwd) && !isSlashCommand) {
+          if (shouldRunHook(cfg, "sessionBrief") && !st.briefSent) {
             st.briefSent = true;
             try {
               const brief = await Promise.race([
@@ -498,8 +561,7 @@ export function apply(ctx) {
             }
           }
 
-          if (cfg.hooks.codeHints) {
-            const promptText = extractLatestPromptText(baseMessages);
+          if (shouldRunHook(cfg, "codeHints")) {
             if (promptText) {
               try {
                 const recentKeys = st.recentHintTurns.flat();
@@ -523,7 +585,7 @@ export function apply(ctx) {
 
         const threshold = Number(cfg.handoffNudgeSteps || 120);
         if (
-          cfg.hooks.handoffNudge &&
+          shouldRunHook(cfg, "handoffNudge") &&
           st.totalSteps >= threshold &&
           (st.lastNudgeStep === 0 || st.totalSteps - st.lastNudgeStep >= 60)
         ) {

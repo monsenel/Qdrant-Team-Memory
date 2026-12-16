@@ -9,7 +9,15 @@ import { fileURLToPath } from "node:url";
 
 import { buildFileSkeleton } from "../core/chunker.js";
 import { compressCommandOutput, bashReadGuardPaths } from "../core/compressor.js";
-import { expandUser, isPathAllowed, loadConfig } from "../core/config.js";
+import {
+  areRulesEnabled,
+  expandUser,
+  getReadGuardPolicy,
+  isPathAllowed,
+  loadEffectiveConfig,
+  shouldRunHook,
+  touchActiveSession,
+} from "../core/config.js";
 import {
   computeRepoId,
   resolveRepoRoot,
@@ -20,8 +28,6 @@ import { recordEvent } from "../core/telemetry.js";
 const PLUGIN_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const BG_INDEX_SCRIPT = path.join(PLUGIN_DIR, "bin", "bg-index.mjs");
 
-const READ_WINDOW = 48;
-const LARGE_LINE_THRESHOLD = 400;
 const MAX_READ_BYTES = 2 * 1024 * 1024;
 
 const locationHash = [...import.meta.url].reduce(
@@ -115,7 +121,7 @@ function spawnBgIndex(mode, repoPath, filePath, sessionId) {
 }
 
 function maybeQueueInitialRepoIndex(sessionKey, directory, cfg) {
-  if (!cfg.hooks.postEditIndex || !directory || !isPathAllowed(directory).allowed) return;
+  if (!shouldRunHook(cfg, "postEditIndex") || !directory || !isPathAllowed(directory).allowed) return;
   const key = `${sessionKey}:${directory}`;
   if (indexedSessions.has(key)) return;
   indexedSessions.add(key);
@@ -134,7 +140,8 @@ function maybeQueueInitialRepoIndex(sessionKey, directory, cfg) {
 }
 
 function handleBeforeTool(toolName, args, directory, sessionKey) {
-  const cfg = loadConfig();
+  touchActiveSession("opencode", sessionKey);
+  const cfg = loadEffectiveConfig({ platform: "opencode", sessionId: sessionKey });
   maybeQueueInitialRepoIndex(sessionKey, directory, cfg);
 
   const st = getSessionState(sessionKey);
@@ -145,11 +152,11 @@ function handleBeforeTool(toolName, args, directory, sessionKey) {
   st.totalSteps += 1;
 
   // The MCP process is shared by sessions. Carry the ID on this call only.
-  if (/^qdrant[-_]teammemory_(get_repo_context|search_code|get_symbol|index_repo|search_memory|save_memory)$/.test(toolName)) {
+  if (/^qdrant[-_]teammemory_(get_repo_context|search_code|get_symbol|index_repo|search_memory|save_memory|configure_team_memory)$/.test(toolName)) {
     return { modifiedArgs: { ...args, _teamMemorySessionId: sessionKey } };
   }
 
-  if (cfg.hooks.codeHints && cfg.opencodeRetrieval.searches && /^(grep|glob|shell|bash)$/i.test(toolName)) {
+  if (shouldRunHook(cfg, "codeHints") && cfg.opencodeRetrieval.searches && /^(grep|glob|shell|bash)$/i.test(toolName)) {
     const query = explorationQuery(toolName, args, directory);
     if (query) {
       const { pending, recent } = st.retrieval;
@@ -163,14 +170,14 @@ function handleBeforeTool(toolName, args, directory, sessionKey) {
     }
   }
 
-  if (!cfg.hooks.readGuard) return null;
-
   const baseDir = directory || process.cwd();
   let paths = [];
   let isBounded = false;
   let isBash = false;
 
   if (/^(read|read_file)$/i.test(toolName)) {
+    const rg = getReadGuardPolicy(cfg, { isBash: false });
+    if (!rg.active) return null;
     const rawFile = String(args?.filePath || args?.file_path || args?.path || "").trim();
     if (!rawFile) return null;
     const expanded = expandUser(rawFile);
@@ -181,8 +188,10 @@ function handleBeforeTool(toolName, args, directory, sessionKey) {
       offset !== undefined &&
       limit !== undefined &&
       Number(limit) > 0 &&
-      Number(limit) <= LARGE_LINE_THRESHOLD;
-  } else if (/^(shell|bash)$/i.test(toolName) && cfg.hooks.bashReadGuard) {
+      (!rg.largeFileBlock || Number(limit) <= rg.largeFileMaxLines);
+  } else if (/^(shell|bash)$/i.test(toolName)) {
+    const rg = getReadGuardPolicy(cfg, { isBash: true });
+    if (!rg.active) return null;
     const cmd = String(args?.command || args?.cmd || "").trim();
     paths = bashReadGuardPaths(cmd, baseDir);
     isBash = true;
@@ -190,7 +199,8 @@ function handleBeforeTool(toolName, args, directory, sessionKey) {
     return null;
   }
 
-  if (!paths.length) return null;
+  const rg = getReadGuardPolicy(cfg, { isBash });
+  if (!rg.active || !paths.length) return null;
   st.step += 1;
   const pendingReads = new Map();
   for (const filePath of paths) {
@@ -211,7 +221,7 @@ function handleBeforeTool(toolName, args, directory, sessionKey) {
     if (!isBounded && sha1) {
       const repoId = computeRepoId(resolveRepoRoot(directory || path.dirname(resolved)));
       const prev = st.reads.get(resolved);
-      if (prev && prev.sha1 === sha1 && st.step - prev.step <= READ_WINDOW) {
+      if (rg.duplicateReadBlock && prev && prev.sha1 === sha1 && st.step - prev.step <= rg.duplicateWindowSteps) {
         st.reads.delete(resolved);
         recordEvent({
           platform: "opencode",
@@ -230,12 +240,12 @@ function handleBeforeTool(toolName, args, directory, sessionKey) {
         );
       }
 
-      if (stat.size <= MAX_READ_BYTES) {
+      if (rg.largeFileBlock && stat.size <= MAX_READ_BYTES) {
         const raw = fs.readFileSync(resolved);
         if (!raw.subarray(0, 8192).includes(0)) {
           const text = raw.toString("utf8");
           const lineCount = text.split(/\r?\n/).length;
-          if (lineCount > LARGE_LINE_THRESHOLD) {
+          if (lineCount > rg.largeFileMaxLines) {
             const warnKey = `${resolved}:${sha1}`;
             if (!st.largeWarned.has(warnKey)) {
               st.largeWarned.add(warnKey);
@@ -258,7 +268,7 @@ function handleBeforeTool(toolName, args, directory, sessionKey) {
                 ok: true,
               });
               throw new Error(
-                `Large unbounded read (${lineCount} lines) of ${path.basename(
+                `Large unbounded read (${lineCount} lines > ${rg.largeFileMaxLines}) of ${path.basename(
                   resolved
                 )}. Use offset+limit or discover get_symbol via execute with search("get_symbol") (retry once if full file is required):\n${skel}`
               );
@@ -281,7 +291,7 @@ function handleBeforeTool(toolName, args, directory, sessionKey) {
   return null;
 }
 
-async function appendSearchHints(tool, args, result, directory, sessionKey) {
+async function appendSearchHints(tool, args, result, directory, sessionKey, cfg) {
   const query = explorationQuery(tool, args, directory);
   if (!query) return;
   const state = getSessionState(sessionKey).retrieval;
@@ -289,6 +299,7 @@ async function appendSearchHints(tool, args, result, directory, sessionKey) {
   const pending = state.pending.get(key);
   if (!pending) return;
   state.pending.delete(key);
+  if (cfg && !shouldRunHook(cfg, "codeHints")) return;
   const blocks = await pending;
   if (state !== getSessionState(sessionKey).retrieval || !result || result.isError || result.output?.exitCode > 1 || !isPathAllowed(directory).allowed) return;
   state.recent.set(key, Date.now());
@@ -311,10 +322,10 @@ async function appendSearchHints(tool, args, result, directory, sessionKey) {
 
 async function handleAfterTool(toolName, args, outputObj, directory, sessionKey) {
   try {
-    const cfg = loadConfig();
+    const cfg = loadEffectiveConfig({ platform: "opencode", sessionId: sessionKey });
 
     if (
-      cfg.hooks.rtkRewrite &&
+      shouldRunHook(cfg, "rtkRewrite") &&
       /^(shell|bash)$/i.test(toolName) &&
       outputObj &&
       typeof outputObj === "object"
@@ -382,8 +393,8 @@ async function handleAfterTool(toolName, args, outputObj, directory, sessionKey)
       }
     }
 
-    await appendSearchHints(toolName, args, outputObj, directory, sessionKey);
-    if (!cfg.hooks.postEditIndex) return;
+    await appendSearchHints(toolName, args, outputObj, directory, sessionKey, cfg);
+    if (!shouldRunHook(cfg, "postEditIndex")) return;
     if (!/^(edit|write|patch|apply_patch|multiedit)$/i.test(toolName)) return;
 
     const baseDir = directory || process.cwd();
@@ -427,7 +438,9 @@ function extractUserPromptText(parts) {
 }
 
 async function buildPromptReminders(sessionKey, directory, promptText) {
-  const cfg = loadConfig();
+  touchActiveSession("opencode", sessionKey);
+  const cfg = loadEffectiveConfig({ platform: "opencode", sessionId: sessionKey });
+  if (!areRulesEnabled(cfg)) return [];
   const st = getSessionState(sessionKey);
   if (st.directory !== directory) {
     st.directory = directory;
@@ -451,7 +464,7 @@ async function buildPromptReminders(sessionKey, directory, promptText) {
 
   const threshold = Number(cfg.handoffNudgeSteps || 120);
   if (
-    cfg.hooks.handoffNudge &&
+    shouldRunHook(cfg, "handoffNudge") &&
     st.totalSteps >= threshold &&
     (st.lastNudgeStep === 0 || st.totalSteps - st.lastNudgeStep >= 60)
   ) {
@@ -477,6 +490,7 @@ async function handleChatMessage(sessionKey, directory, output) {
     if (!output || !Array.isArray(output.parts)) return;
     if (output.parts.some((p) => p.synthetic && p.text?.includes("[team-memory"))) return;
     const promptText = extractUserPromptText(output.parts);
+    if (promptText.trim().startsWith("/")) return;
     const reminders = await buildPromptReminders(sessionKey, directory, promptText);
     for (const r of reminders) {
       output.parts.push({
@@ -494,6 +508,7 @@ async function handleSessionPrompt(sessionKey, directory, event) {
   try {
     if (!event || !event.prompt || typeof event.prompt.text !== "string") return;
     if (event.prompt.text.includes("<system-reminder>\n[team-memory")) return;
+    if (event.prompt.text.trim().startsWith("/")) return;
     const reminders = await buildPromptReminders(sessionKey, directory, event.prompt.text);
     if (!reminders.length) return;
     const block = reminders.join("\n");
