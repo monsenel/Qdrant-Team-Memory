@@ -16,12 +16,24 @@ import {
   bashReadGuardPaths,
 } from "./compressor.js";
 import {
+  SESSION_OVERRIDE_TTL_MS,
   addPolicyRule,
+  areRulesEnabled,
+  clearSessionOverride,
+  getReadGuardPolicy,
+  getSessionOverride,
   isPathAllowed,
+  listActiveSessions,
   loadConfig,
+  loadEffectiveConfig,
+  normalizeConfig,
   readPolicyState,
   removePolicyRule,
+  resolveLatestSessionId,
   saveConfig,
+  saveSessionOverride,
+  shouldRunHook,
+  touchActiveSession,
 } from "./config.js";
 import { builtinEmbed } from "./embedder.js";
 import { createApiHandler } from "./http-api.js";
@@ -1520,6 +1532,280 @@ test("config-ui.mjs supports detached start, status, restart, and stop", () => {
     } catch {
       // ignore
     }
+    env.cleanup();
+  }
+});
+
+test("global rules normalization, per-session overrides, TTL pruning, and active session tracking", () => {
+  const env = withTempEnv();
+  try {
+    const def = loadConfig();
+    assert.equal(def.rules.enabled, true);
+    assert.equal(def.rules.largeFileBlock, true);
+    assert.equal(def.rules.largeFileMaxLines, 400);
+    assert.equal(def.rules.duplicateReadBlock, true);
+    assert.equal(def.rules.duplicateWindowSteps, 48);
+
+    // 0 threshold safeguards disable the rule rather than matching lineCount > 0
+    const zeroSafe = normalizeConfig({ rules: { largeFileMaxLines: 0, duplicateWindowSteps: 0 } });
+    assert.equal(zeroSafe.rules.largeFileBlock, false);
+    assert.equal(zeroSafe.rules.largeFileMaxLines, 400);
+    assert.equal(zeroSafe.rules.duplicateReadBlock, false);
+    assert.equal(zeroSafe.rules.duplicateWindowSteps, 48);
+
+    saveConfig({ rules: { largeFileMaxLines: 500 }, hooks: { rtkRewrite: true } });
+    const now = Date.now();
+    saveSessionOverride(
+      { platform: "antigravity", sessionId: "conv/1:special" },
+      { rules: { largeFileMaxLines: 4000 }, hooks: { rtkRewrite: false } },
+      { now }
+    );
+    // Exact and sanitized lookup both work
+    const effExact = loadEffectiveConfig({ platform: "antigravity", sessionId: "conv/1:special", now });
+    const effSan = loadEffectiveConfig({ platform: "antigravity", sessionId: "conv_1_special", now });
+    assert.equal(effExact.rules.largeFileMaxLines, 4000);
+    assert.equal(effExact.hooks.rtkRewrite, false);
+    assert.equal(effExact.rules.duplicateWindowSteps, 48);
+    assert.equal(effSan.rules.largeFileMaxLines, 4000);
+
+    // Global remains unaffected
+    const effOther = loadEffectiveConfig({ platform: "antigravity", sessionId: "conv-other", now });
+    assert.equal(effOther.rules.largeFileMaxLines, 500);
+    assert.equal(effOther.hooks.rtkRewrite, true);
+
+    // Null unsets a single field in session override
+    const partial = saveSessionOverride(
+      { platform: "antigravity", sessionId: "conv/1:special" },
+      { rules: { largeFileMaxLines: null } },
+      { now }
+    );
+    assert.equal(partial.effectiveConfig.rules.largeFileMaxLines, 500);
+    assert.equal(partial.effectiveConfig.hooks.rtkRewrite, false);
+
+    // Master kill-switch disables all hook/rule evaluation helpers
+    saveSessionOverride(
+      { platform: "antigravity", sessionId: "conv/1:special" },
+      { rules: { enabled: false } },
+      { now }
+    );
+    const paused = loadEffectiveConfig({ platform: "antigravity", sessionId: "conv/1:special", now });
+    assert.equal(areRulesEnabled(paused), false);
+    assert.equal(shouldRunHook(paused, "sessionBrief"), false);
+    assert.equal(getReadGuardPolicy(paused).active, false);
+
+    // 7-day TTL auto-prunes expired session overrides
+    assert.equal(getSessionOverride("antigravity", "conv/1:special", { now: now + SESSION_OVERRIDE_TTL_MS + 1000 }), null);
+
+    clearSessionOverride({ platform: "antigravity", sessionId: "conv/1:special" }, { now });
+    assert.equal(getSessionOverride("antigravity", "conv/1:special", { now }), null);
+
+    // Active session tracking & latest resolution
+    touchActiveSession("antigravity", "s-older", { now: now - 5000 });
+    touchActiveSession("antigravity", "s-newer", { now });
+    assert.equal(resolveLatestSessionId("antigravity", { now }), "s-newer");
+    assert.equal(listActiveSessions({ now }).length, 2);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("HTTP API manages /api/session-overrides and exposes knownSessions in /api/overview", async () => {
+  const env = withTempEnv();
+  const handler = createApiHandler();
+  const server = http.createServer(handler);
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const baseUrl = `http://127.0.0.1:${server.address().port}/api`;
+  try {
+    saveConfig({ qdrantUrl: "http://127.0.0.1:19999" });
+    touchActiveSession("antigravity", "sess-http-1");
+
+    let res = await fetch(`${baseUrl}/session-overrides`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        sessionKey: "antigravity:sess-http-1",
+        overrides: { rules: { largeFileMaxLines: 4000 }, hooks: { rtkRewrite: false } },
+      }),
+    });
+    assert.equal(res.status, 200);
+    const putData = await res.json();
+    assert.equal(putData.effectiveConfig.rules.largeFileMaxLines, 4000);
+    assert.equal(putData.effectiveConfig.hooks.rtkRewrite, false);
+
+    res = await fetch(`${baseUrl}/session-overrides/effective?session_key=${encodeURIComponent("antigravity:sess-http-1")}`);
+    assert.equal(res.status, 200);
+    const effData = await res.json();
+    assert.equal(effData.overrides.rules.largeFileMaxLines, 4000);
+
+    res = await fetch(`${baseUrl}/overview`);
+    assert.equal(res.status, 200);
+    const ov = await res.json();
+    assert.ok(ov.sessionOverrides["antigravity:sess-http-1"]);
+    const known = ov.knownSessions.find((s) => s.key === "antigravity:sess-http-1");
+    assert.ok(known);
+    assert.equal(known.hasOverrides, true);
+
+    res = await fetch(`${baseUrl}/session-overrides/reset`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ sessionKey: "antigravity:sess-http-1" }),
+    });
+    assert.equal(res.status, 200);
+    const resetData = await res.json();
+    assert.equal(resetData.cleared, true);
+    assert.equal(resetData.sessionOverrides["antigravity:sess-http-1"], undefined);
+  } finally {
+    await new Promise((r) => server.close(r));
+    env.cleanup();
+  }
+});
+
+test("Antigravity hooks enforce custom line threshold, per-session RTK disable, and rules kill-switch", () => {
+  const env = withTempEnv();
+  try {
+    const ws = path.join(env.tmp, "ws-rules");
+    fs.mkdirSync(ws, { recursive: true });
+    addPolicyRule(ws, false);
+
+    const file600 = path.join(ws, "medium.js");
+    const file4100 = path.join(ws, "huge4100.js");
+    fs.writeFileSync(file600, Array.from({ length: 600 }, (_, i) => `export const m${i} = ${i};`).join("\n"), "utf8");
+    fs.writeFileSync(file4100, Array.from({ length: 4100 }, (_, i) => `export const h${i} = ${i};`).join("\n"), "utf8");
+
+    saveConfig({ qdrantUrl: "http://127.0.0.1:19999", hooks: { readGuard: true, bashReadGuard: true, rtkRewrite: true } });
+
+    const runRead = (convId, target) =>
+      JSON.parse(
+        execFileSync(process.execPath, [path.join(AGY_DIR, "scripts/pre_read_guard.mjs")], {
+          input: JSON.stringify({ conversationId: convId, stepIdx: 1, toolCall: { args: { Path: target } } }),
+          encoding: "utf8",
+        })
+      );
+
+    const runCmd = (convId, cmd) =>
+      JSON.parse(
+        execFileSync(process.execPath, [path.join(AGY_DIR, "scripts/pre_run_command.mjs")], {
+          input: JSON.stringify({ conversationId: convId, stepIdx: 1, toolCall: { args: { CommandLine: cmd, Cwd: ws } } }),
+          encoding: "utf8",
+        })
+      );
+
+    // Default 400-line threshold blocks 600-line file
+    assert.equal(runRead("sess-default", file600).decision, "deny");
+
+    // Session A sets largeFileMaxLines=4000 and disables rtkRewrite
+    saveSessionOverride(
+      { platform: "antigravity", sessionId: "sess-a" },
+      { rules: { largeFileMaxLines: 4000 }, hooks: { rtkRewrite: false } }
+    );
+    assert.equal(runRead("sess-a", file600).decision, "allow");
+    const blocked4100 = runRead("sess-a", file4100);
+    assert.equal(blocked4100.decision, "deny");
+    assert.match(blocked4100.reason, /4100 lines > 4000/);
+
+    // Session A leaves command untouched; Session B still rewrites/wraps noisy command
+    const cmdA = runCmd("sess-a", "npx vitest run");
+    assert.equal(cmdA.decision, "allow");
+    assert.equal(cmdA.overwrite, undefined);
+
+    const cmdB = runCmd("sess-b", "npx vitest run");
+    assert.equal(cmdB.decision, "allow");
+    assert.ok(cmdB.overwrite?.CommandLine);
+
+    // Session C disables all rules via master kill-switch
+    saveSessionOverride({ platform: "antigravity", sessionId: "sess-c" }, { rules: { enabled: false } });
+    assert.equal(runRead("sess-c", file4100).decision, "allow");
+    assert.equal(runCmd("sess-c", "npx vitest run").overwrite, undefined);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("configure_team_memory MCP tool updates global and per-session rules/RTK in agy and codex", async () => {
+  const env = withTempEnv();
+  try {
+    saveConfig({ qdrantUrl: "http://127.0.0.1:19999" });
+    touchActiveSession("antigravity", "agy-conv-42");
+
+    const callMcp = (serverScript, toolArgs, extraEnv = {}) =>
+      new Promise((resolve, reject) => {
+        const proc = spawn(process.execPath, [serverScript], {
+          stdio: ["pipe", "pipe", "pipe"],
+          env: { ...process.env, ...extraEnv },
+        });
+        let out = "";
+        let err = "";
+        proc.stdout.on("data", (d) => (out += d.toString("utf8")));
+        proc.stderr.on("data", (d) => (err += d.toString("utf8")));
+        proc.on("close", (code) => {
+          if (code !== 0) return reject(new Error(`exit ${code}: ${err}`));
+          const lines = out.trim().split("\n").map((l) => JSON.parse(l));
+          const callRes = lines.find((m) => m.id === 2);
+          resolve(JSON.parse(callRes.result.content[0].text));
+        });
+        proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" }) + "\n");
+        proc.stdin.write(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 2,
+            method: "tools/call",
+            params: { name: "configure_team_memory", arguments: toolArgs },
+          }) + "\n"
+        );
+        proc.stdin.end();
+      });
+
+    // Global change via agy MCP
+    const agyGlobal = await callMcp(path.join(AGY_DIR, "bin/mcp-server.mjs"), {
+      scope: "global",
+      large_file_max_lines: 1500,
+      rtk_enabled: false,
+    });
+    assert.equal(agyGlobal.scope, "global");
+    assert.equal(agyGlobal.effectiveConfig.rules.largeFileMaxLines, 1500);
+    assert.equal(agyGlobal.effectiveConfig.hooks.rtkRewrite, false);
+
+    // Session override via agy MCP auto-resolving latest active session (when env var not set)
+    const agySess = await callMcp(
+      path.join(AGY_DIR, "bin/mcp-server.mjs"),
+      {
+        scope: "session",
+        large_file_max_lines: 4000,
+        rtk_enabled: true,
+        rules_enabled: false,
+      },
+      { ANTIGRAVITY_CONVERSATION_ID: "" }
+    );
+    assert.equal(agySess.scope, "session");
+    assert.equal(agySess.sessionId, "agy-conv-42");
+    assert.equal(agySess.sessionIdSource, "latest_active");
+    assert.equal(agySess.effectiveConfig.rules.largeFileMaxLines, 4000);
+    assert.equal(agySess.effectiveConfig.hooks.rtkRewrite, true);
+    assert.equal(agySess.effectiveConfig.rules.enabled, false);
+    // Global stays untouched at 1500
+    assert.equal(agySess.config.rules.largeFileMaxLines, 1500);
+
+    // Reset session back to global
+    const agyReset = await callMcp(path.join(AGY_DIR, "bin/mcp-server.mjs"), {
+      scope: "session",
+      session_id: "agy-conv-42",
+      reset_session: true,
+    });
+    assert.equal(agyReset.reset, true);
+    assert.equal(agyReset.sessionOverrides, null);
+    assert.equal(agyReset.effectiveConfig.rules.largeFileMaxLines, 1500);
+
+    // Codex MCP using CODEX_THREAD_ID env var
+    const codexSess = await callMcp(
+      path.join(CODEX_DIR, "bin/mcp-server.mjs"),
+      { scope: "session", large_file_max_lines: 0 },
+      { CODEX_THREAD_ID: "codex-thread-9" }
+    );
+    assert.equal(codexSess.sessionId, "codex-thread-9");
+    assert.equal(codexSess.sessionIdSource, "env");
+    assert.equal(codexSess.effectiveConfig.rules.largeFileBlock, false);
+    assert.equal(codexSess.effectiveConfig.rules.largeFileMaxLines, 1500);
+  } finally {
     env.cleanup();
   }
 });
