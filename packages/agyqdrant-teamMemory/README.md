@@ -65,18 +65,18 @@ The **`Live Session`** tab (auto-refreshes every 5s) shows estimated token savin
 - `get_symbol` — Compact `## Symbols` outline or numbered symbol slice
 - `index_repo` — Incremental SHA-1 repo indexer (respects `allow.txt`)
 - `search_memory` / `save_memory` — Persistent `decision`, `gotcha`, `rejected_approach`, `handoff`, and `architecture` storage
-- `configure_team_memory` — Inspect/update Qdrant URL or retrieve the Config Web UI URL
+- `configure_team_memory` — Inspect/update Qdrant settings, change or disable rules/RTK globally or per-session, or retrieve the Config Web UI URL
 
 ### Antigravity Lifecycle Hooks (`hooks.json`)
 | Hook | Purpose |
 |---|---|
 | `SessionStart` | Injects `[team-memory]` brief + queues detached incremental repo index |
 | `PreInvocation` | Injects AST symbol hints (`score >= 0.48`), post-compaction memory recall, and step 180/350 handoff nudge |
-| `PreToolUse` (`read_file`, `view_file`) | Blocks unchanged duplicate reads (12-step window) & first unbounded `>400`-line read with inline outline |
-| `PreToolUse` (`run_command`) | Optional `rtk` output compression for read-only/test commands (auto-skips if `rtk` is absent) |
+| `PreToolUse` (`read_file`, `view_file`) | Blocks unchanged duplicate reads (configurable window, default 48 steps) & first unbounded large reads (configurable threshold, default 400 lines) with inline outline |
+| `PreToolUse` (`run_command`) | Bash read guard + optional `rtk` / embedded output compression for read-only/test commands |
 | `PostToolUse` | Spawns detached incremental file re-indexing after edits on allowlisted paths |
 
-*(All hooks are fail-open and toggleable in the dashboard's **Configuration** tab. Use `/handoff` and `/configure` skills anytime.)*
+*(All hooks, rule thresholds, and RTK compression are fail-open and configurable globally or per-session in the dashboard's **Configuration** / **Live Session** tabs or via `configure_team_memory` / `/configure`.)*
 
 ---
 
