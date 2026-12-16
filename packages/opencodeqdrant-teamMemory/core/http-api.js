@@ -5,14 +5,21 @@ import path from "node:path";
 
 import {
   addPolicyRule,
+  clearSessionOverride,
   ensureDefaultConfigExists,
   getCacheDir,
   getConfigPath,
+  getSessionOverride,
   isPathAllowed,
+  listActiveSessions,
+  listSessionOverrides,
   loadConfig,
+  loadEffectiveConfig,
+  parseSessionKey,
   readPolicyState,
   removePolicyRule,
   saveConfig,
+  saveSessionOverride,
   writePolicyRaw,
 } from "./config.js";
 import { renderConfigUiHtml } from "./config-ui-html.js";
@@ -71,6 +78,93 @@ function parsePositiveIntParam(raw, fallback, max) {
   const n = Number(raw);
   if (!Number.isFinite(n) || n <= 0) return fallback;
   return Math.min(Math.trunc(n), max);
+}
+
+function countOverrideFields(overrides = {}) {
+  if (!overrides || typeof overrides !== "object") return 0;
+  let count = 0;
+  if (overrides.handoffNudgeSteps !== undefined) count += 1;
+  for (const group of ["hooks", "rules", "opencodeRetrieval"]) {
+    if (overrides[group] && typeof overrides[group] === "object") {
+      count += Object.keys(overrides[group]).length;
+    }
+  }
+  return count;
+}
+
+function buildKnownSessions(telemetrySessions = [], activeSessions = [], overridesMap = {}) {
+  const byKey = new Map();
+  const upsert = (entry) => {
+    if (!entry?.key || !entry?.sessionId) return;
+    const prev = byKey.get(entry.key) || {
+      key: entry.key,
+      platform: entry.platform || "unknown",
+      sessionId: entry.sessionId,
+      repoId: "",
+      lastSeenAt: 0,
+      active: false,
+      isActiveSession: false,
+      hasOverrides: false,
+      overrideCount: 0,
+      netTokensSavedEst: 0,
+      tokensSavedEst: 0,
+    };
+    byKey.set(entry.key, {
+      ...prev,
+      ...entry,
+      repoId: entry.repoId || prev.repoId || "",
+      lastSeenAt: Math.max(Number(prev.lastSeenAt || 0), Number(entry.lastSeenAt || 0)),
+      active: Boolean(prev.active || entry.active),
+      isActiveSession: Boolean(prev.isActiveSession || entry.isActiveSession),
+      hasOverrides: Boolean(prev.hasOverrides || entry.hasOverrides),
+      overrideCount: Math.max(Number(prev.overrideCount || 0), Number(entry.overrideCount || 0)),
+      netTokensSavedEst: entry.netTokensSavedEst ?? prev.netTokensSavedEst,
+      tokensSavedEst: entry.tokensSavedEst ?? prev.tokensSavedEst,
+    });
+  };
+
+  for (const s of telemetrySessions) {
+    const ts = s.lastEventAt ? Date.parse(s.lastEventAt) || 0 : 0;
+    upsert({
+      key: s.key,
+      platform: s.platform,
+      sessionId: s.sessionId,
+      repoId: s.repoId || "",
+      lastSeenAt: ts,
+      active: Boolean(s.active),
+      netTokensSavedEst: Number(s.netTokensSavedEst || 0),
+      tokensSavedEst: Number(s.tokensSavedEst || 0),
+    });
+  }
+
+  const now = Date.now();
+  for (const a of activeSessions) {
+    upsert({
+      key: a.key,
+      platform: a.platform,
+      sessionId: a.sessionId,
+      repoId: a.repoId || "",
+      lastSeenAt: Number(a.lastSeenAt || 0),
+      active: now - Number(a.lastSeenAt || 0) < 30 * 60 * 1000,
+      isActiveSession: true,
+    });
+  }
+
+  for (const ov of Object.values(overridesMap || {})) {
+    const count = countOverrideFields(ov.overrides);
+    upsert({
+      key: ov.key,
+      platform: ov.platform,
+      sessionId: ov.sessionId,
+      lastSeenAt: Number(ov.updatedAt || 0),
+      hasOverrides: count > 0,
+      overrideCount: count,
+    });
+  }
+
+  return [...byKey.values()]
+    .filter((entry) => entry.hasOverrides || entry.isActiveSession || (entry.platform !== "unknown" && entry.sessionId !== "mcp"))
+    .sort((a, b) => Number(b.lastSeenAt || 0) - Number(a.lastSeenAt || 0));
 }
 
 function sendJson(res, status, payload) {
@@ -149,6 +243,9 @@ export function createApiHandler(options = {}) {
         ]);
         const policy = readPolicyState();
         const telemetry = readTelemetry({ limit: 50 });
+        const sessionOverrides = listSessionOverrides();
+        const activeSessions = listActiveSessions();
+        const knownSessions = buildKnownSessions(telemetry.sessions, activeSessions, sessionOverrides);
         const extra = typeof extraOverview === "function" ? await extraOverview(cfg) : {};
         return sendJson(res, 200, {
           configPath: getConfigPath(),
@@ -156,9 +253,77 @@ export function createApiHandler(options = {}) {
           health,
           repos,
           policy,
+          sessionOverrides,
+          knownSessions,
           telemetrySummary: telemetry.summary,
           telemetrySessions: telemetry.sessions,
           ...extra,
+        });
+      }
+
+      if (routePath === "/session-overrides" && method === "GET") {
+        const sessionOverrides = listSessionOverrides();
+        const telemetry = readTelemetry({ limit: 1 });
+        const knownSessions = buildKnownSessions(telemetry.sessions, listActiveSessions(), sessionOverrides);
+        return sendJson(res, 200, { sessionOverrides, knownSessions });
+      }
+
+      if (routePath === "/session-overrides/effective" && method === "GET") {
+        const sessionKey = parsed.searchParams.get("session_key") || "";
+        const platform = parsed.searchParams.get("platform") || "";
+        const sessionId = parsed.searchParams.get("session_id") || "";
+        const target = sessionKey ? parseSessionKey(sessionKey, platform) : parseSessionKey(sessionId, platform);
+        if (!target.sessionId) {
+          return sendJson(res, 400, { error: "session_key or session_id is required" });
+        }
+        const record = getSessionOverride(target.platform, target.sessionId);
+        const effective = loadEffectiveConfig({ platform: target.platform, sessionId: target.sessionId });
+        return sendJson(res, 200, {
+          key: target.key,
+          platform: target.platform,
+          sessionId: target.sessionId,
+          globalConfig: maskConfigForClient(cfg),
+          overrides: record?.overrides || null,
+          effectiveConfig: maskConfigForClient(effective),
+        });
+      }
+
+      if (routePath === "/session-overrides" && method === "PUT") {
+        const body = await readJsonBody(req);
+        const target = body?.sessionKey
+          ? parseSessionKey(body.sessionKey, body.platform || "")
+          : parseSessionKey(body?.sessionId || "", body?.platform || "");
+        if (!target.sessionId) {
+          return sendJson(res, 400, { error: "sessionKey or sessionId is required" });
+        }
+        const saved = saveSessionOverride(
+          { platform: target.platform, sessionId: target.sessionId },
+          body?.overrides || {},
+          { replace: Boolean(body?.replace) }
+        );
+        return sendJson(res, 200, {
+          key: saved.key,
+          platform: saved.platform,
+          sessionId: saved.sessionId,
+          overrides: saved.overrides,
+          effectiveConfig: maskConfigForClient(saved.effectiveConfig),
+          sessionOverrides: listSessionOverrides(),
+        });
+      }
+
+      if ((routePath === "/session-overrides/reset" && method === "POST") || (routePath === "/session-overrides" && method === "DELETE")) {
+        const body = method === "POST" ? await readJsonBody(req) : {};
+        const sessionKey = body?.sessionKey || parsed.searchParams.get("session_key") || "";
+        const platform = body?.platform || parsed.searchParams.get("platform") || "";
+        const sessionId = body?.sessionId || parsed.searchParams.get("session_id") || "";
+        const target = sessionKey ? parseSessionKey(sessionKey, platform) : parseSessionKey(sessionId, platform);
+        if (!target.sessionId) {
+          return sendJson(res, 400, { error: "sessionKey or sessionId is required" });
+        }
+        const resReset = clearSessionOverride({ platform: target.platform, sessionId: target.sessionId });
+        return sendJson(res, 200, {
+          ...resReset,
+          sessionOverrides: listSessionOverrides(),
         });
       }
 

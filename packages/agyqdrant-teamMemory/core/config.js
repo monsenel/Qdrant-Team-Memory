@@ -3,6 +3,8 @@ import os from "node:os";
 import path from "node:path";
 
 export const IGNORE_MARKER = ".team-memory-ignore";
+export const SESSION_OVERRIDE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+export const ACTIVE_SESSION_TOUCH_MS = 30 * 1000;
 
 export const DEFAULT_CONFIG = {
   qdrantUrl: "http://127.0.0.1:6333",
@@ -19,6 +21,13 @@ export const DEFAULT_CONFIG = {
   configUiPort: 8769,
   handoffNudgeSteps: 120,
   opencodeRetrieval: { memories: true, searches: true, briefChars: 400, memoryChars: 400, hintChars: 320, timeoutMs: 1500 },
+  rules: {
+    enabled: true,
+    largeFileBlock: true,
+    largeFileMaxLines: 400,
+    duplicateReadBlock: true,
+    duplicateWindowSteps: 48,
+  },
   hooks: {
     sessionBrief: true,
     codeHints: true,
@@ -99,13 +108,40 @@ export function loadConfig() {
 }
 
 export function normalizeConfig(raw = {}) {
-  const hooks = {
-    ...DEFAULT_CONFIG.hooks,
-    ...(raw.hooks && typeof raw.hooks === "object" ? raw.hooks : {}),
-  };
+  const rawHooks = raw.hooks && typeof raw.hooks === "object" ? raw.hooks : {};
+  const hooks = { ...DEFAULT_CONFIG.hooks };
   for (const key of Object.keys(DEFAULT_CONFIG.hooks)) {
-    hooks[key] = Boolean(hooks[key]);
+    if (rawHooks[key] !== undefined && rawHooks[key] !== null) {
+      hooks[key] = Boolean(rawHooks[key]);
+    }
   }
+
+  const rawRules = raw.rules && typeof raw.rules === "object" ? raw.rules : {};
+  const rules = { ...DEFAULT_CONFIG.rules };
+  for (const bKey of ["enabled", "largeFileBlock", "duplicateReadBlock"]) {
+    if (rawRules[bKey] !== undefined && rawRules[bKey] !== null) {
+      rules[bKey] = Boolean(rawRules[bKey]);
+    }
+  }
+  const rawMaxLines = Number(rawRules.largeFileMaxLines);
+  if (rawRules.largeFileMaxLines !== undefined && rawRules.largeFileMaxLines !== null && Number.isFinite(rawMaxLines)) {
+    const trunc = Math.trunc(rawMaxLines);
+    if (trunc === 0 && rawRules.largeFileBlock === undefined) {
+      rules.largeFileBlock = false;
+    } else if (trunc >= 1 && trunc <= 100000) {
+      rules.largeFileMaxLines = trunc;
+    }
+  }
+  const rawDupWin = Number(rawRules.duplicateWindowSteps);
+  if (rawRules.duplicateWindowSteps !== undefined && rawRules.duplicateWindowSteps !== null && Number.isFinite(rawDupWin)) {
+    const trunc = Math.trunc(rawDupWin);
+    if (trunc === 0 && rawRules.duplicateReadBlock === undefined) {
+      rules.duplicateReadBlock = false;
+    } else if (trunc >= 1 && trunc <= 1000) {
+      rules.duplicateWindowSteps = trunc;
+    }
+  }
+
   const retrieval = raw.opencodeRetrieval || {};
   const opencodeRetrieval = { ...DEFAULT_CONFIG.opencodeRetrieval };
   for (const key of ["memories", "searches"]) {
@@ -152,24 +188,63 @@ export function normalizeConfig(raw = {}) {
         ? Math.trunc(configUiPort)
         : DEFAULT_CONFIG.configUiPort,
     handoffNudgeSteps:
-      Number.isFinite(handoffNudgeSteps) && handoffNudgeSteps >= 40 && handoffNudgeSteps <= 1000
+      Number.isFinite(handoffNudgeSteps) && handoffNudgeSteps >= 10 && handoffNudgeSteps <= 5000
         ? Math.trunc(handoffNudgeSteps)
         : DEFAULT_CONFIG.handoffNudgeSteps,
     opencodeRetrieval,
+    rules,
     hooks,
   };
 }
 
 export function saveConfig(partial = {}) {
   const current = loadConfig();
+  const partialHooks = partial.hooks && typeof partial.hooks === "object" ? partial.hooks : {};
+  const nextHooks = { ...current.hooks };
+  for (const key of Object.keys(DEFAULT_CONFIG.hooks)) {
+    if (key in partialHooks) {
+      nextHooks[key] = partialHooks[key] === null ? DEFAULT_CONFIG.hooks[key] : Boolean(partialHooks[key]);
+    }
+  }
+
+  const partialRules = partial.rules && typeof partial.rules === "object" ? partial.rules : {};
+  const nextRules = { ...current.rules };
+  for (const bKey of ["enabled", "largeFileBlock", "duplicateReadBlock"]) {
+    if (bKey in partialRules) {
+      nextRules[bKey] = partialRules[bKey] === null ? DEFAULT_CONFIG.rules[bKey] : Boolean(partialRules[bKey]);
+    }
+  }
+  if ("largeFileMaxLines" in partialRules) {
+    if (partialRules.largeFileMaxLines === null) {
+      nextRules.largeFileMaxLines = DEFAULT_CONFIG.rules.largeFileMaxLines;
+    } else {
+      const n = Number(partialRules.largeFileMaxLines);
+      if (Number.isFinite(n) && Math.trunc(n) === 0) {
+        if (partialRules.largeFileBlock === undefined) nextRules.largeFileBlock = false;
+      } else if (Number.isFinite(n)) {
+        nextRules.largeFileMaxLines = n;
+      }
+    }
+  }
+  if ("duplicateWindowSteps" in partialRules) {
+    if (partialRules.duplicateWindowSteps === null) {
+      nextRules.duplicateWindowSteps = DEFAULT_CONFIG.rules.duplicateWindowSteps;
+    } else {
+      const n = Number(partialRules.duplicateWindowSteps);
+      if (Number.isFinite(n) && Math.trunc(n) === 0) {
+        if (partialRules.duplicateReadBlock === undefined) nextRules.duplicateReadBlock = false;
+      } else if (Number.isFinite(n)) {
+        nextRules.duplicateWindowSteps = n;
+      }
+    }
+  }
+
   const merged = {
     ...current,
     ...partial,
     opencodeRetrieval: { ...current.opencodeRetrieval, ...partial.opencodeRetrieval },
-    hooks: {
-      ...current.hooks,
-      ...(partial.hooks && typeof partial.hooks === "object" ? partial.hooks : {}),
-    },
+    rules: nextRules,
+    hooks: nextHooks,
   };
   const next = normalizeConfig(merged);
   atomicWriteText(getConfigPath(), JSON.stringify(next, null, 2) + "\n");
@@ -328,4 +403,557 @@ export function isPathAllowed(inputPath) {
   if (bestLen < 0) return { allowed: false, reason: "not_in_allowlist" };
   if (bestExcluded) return { allowed: false, reason: `excluded:${bestRule}` };
   return { allowed: true, reason: `allowed:${bestRule}` };
+}
+
+export function areRulesEnabled(cfg) {
+  return cfg?.rules?.enabled !== false;
+}
+
+export function shouldRunHook(cfg, hookName) {
+  return areRulesEnabled(cfg) && Boolean(cfg?.hooks?.[hookName]);
+}
+
+export function getReadGuardPolicy(cfg, { isBash = false } = {}) {
+  const master = areRulesEnabled(cfg) && Boolean(cfg?.hooks?.readGuard);
+  const active = isBash ? master && Boolean(cfg?.hooks?.bashReadGuard) : master;
+  return {
+    active,
+    largeFileBlock: active && cfg?.rules?.largeFileBlock !== false,
+    largeFileMaxLines: Number(cfg?.rules?.largeFileMaxLines || DEFAULT_CONFIG.rules.largeFileMaxLines),
+    duplicateReadBlock: active && cfg?.rules?.duplicateReadBlock !== false,
+    duplicateWindowSteps: Number(cfg?.rules?.duplicateWindowSteps || DEFAULT_CONFIG.rules.duplicateWindowSteps),
+  };
+}
+
+export function getSessionOverridesPath() {
+  return path.join(getCacheDir(), "session-overrides.json");
+}
+
+export function getActiveSessionsPath() {
+  return path.join(getCacheDir(), "active-sessions.json");
+}
+
+const KNOWN_PLATFORMS = new Set(["antigravity", "codex", "opencode", "zcode", "dsh", "unknown"]);
+
+export function sanitizeSessionId(sessionId) {
+  return String(sessionId || "").replace(/[^a-zA-Z0-9._-]/g, "_");
+}
+
+export function parseSessionKey(rawKey, fallbackPlatform = "") {
+  const raw = String(rawKey || "").trim();
+  const fallback = String(fallbackPlatform || "").trim().toLowerCase();
+  if (!raw) {
+    return { key: "", platform: fallback || "unknown", sessionId: "" };
+  }
+  const colonIdx = raw.indexOf(":");
+  if (colonIdx > 0) {
+    const prefix = raw.slice(0, colonIdx).toLowerCase();
+    const rest = raw.slice(colonIdx + 1).trim();
+    if (KNOWN_PLATFORMS.has(prefix) || !fallback) {
+      return {
+        key: `${prefix}:${rest}`,
+        platform: prefix,
+        sessionId: rest,
+      };
+    }
+  }
+  const platform = fallback || "unknown";
+  return {
+    key: `${platform}:${raw}`,
+    platform,
+    sessionId: raw,
+  };
+}
+
+function resolveSessionTarget({ platform = "", sessionId = "", sessionKey = "" } = {}) {
+  if (sessionKey) return parseSessionKey(sessionKey, platform);
+  const sid = String(sessionId || "").trim();
+  if (!sid) return { key: "", platform: String(platform || "unknown").toLowerCase(), sessionId: "" };
+  return parseSessionKey(sid, platform);
+}
+
+function readJsonFileSafe(filePath, fallback) {
+  try {
+    if (!fs.existsSync(filePath)) return fallback;
+    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+    return parsed && typeof parsed === "object" ? parsed : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function pruneOverrideStore(sessionsMap, now = Date.now()) {
+  const next = {};
+  for (const [k, entry] of Object.entries(sessionsMap || {})) {
+    if (!entry || typeof entry !== "object") continue;
+    const updatedAt = Number(entry.updatedAt || 0);
+    if (updatedAt > 0 && now - updatedAt > SESSION_OVERRIDE_TTL_MS) continue;
+    if (!entry.overrides || typeof entry.overrides !== "object" || !Object.keys(entry.overrides).length) continue;
+    next[k] = entry;
+  }
+  return next;
+}
+
+function sanitizeOverridePatch(patch = {}) {
+  const out = {};
+  if (!patch || typeof patch !== "object") return out;
+
+  if ("handoffNudgeSteps" in patch) {
+    if (patch.handoffNudgeSteps === null) {
+      out.handoffNudgeSteps = null;
+    } else {
+      const n = Number(patch.handoffNudgeSteps);
+      if (Number.isFinite(n) && n >= 10 && n <= 5000) {
+        out.handoffNudgeSteps = Math.trunc(n);
+      }
+    }
+  }
+
+  if (patch.hooks && typeof patch.hooks === "object") {
+    const h = {};
+    for (const key of Object.keys(DEFAULT_CONFIG.hooks)) {
+      if (!(key in patch.hooks)) continue;
+      h[key] = patch.hooks[key] === null ? null : Boolean(patch.hooks[key]);
+    }
+    if (Object.keys(h).length) out.hooks = h;
+  }
+
+  if (patch.rules && typeof patch.rules === "object") {
+    const r = {};
+    for (const bKey of ["enabled", "largeFileBlock", "duplicateReadBlock"]) {
+      if (bKey in patch.rules) {
+        r[bKey] = patch.rules[bKey] === null ? null : Boolean(patch.rules[bKey]);
+      }
+    }
+    if ("largeFileMaxLines" in patch.rules) {
+      if (patch.rules.largeFileMaxLines === null) {
+        r.largeFileMaxLines = null;
+      } else {
+        const n = Number(patch.rules.largeFileMaxLines);
+        if (Number.isFinite(n)) {
+          const trunc = Math.trunc(n);
+          if (trunc === 0) {
+            if (patch.rules.largeFileBlock === undefined) r.largeFileBlock = false;
+          } else if (trunc >= 1 && trunc <= 100000) {
+            r.largeFileMaxLines = trunc;
+          }
+        }
+      }
+    }
+    if ("duplicateWindowSteps" in patch.rules) {
+      if (patch.rules.duplicateWindowSteps === null) {
+        r.duplicateWindowSteps = null;
+      } else {
+        const n = Number(patch.rules.duplicateWindowSteps);
+        if (Number.isFinite(n)) {
+          const trunc = Math.trunc(n);
+          if (trunc === 0) {
+            if (patch.rules.duplicateReadBlock === undefined) r.duplicateReadBlock = false;
+          } else if (trunc >= 1 && trunc <= 1000) {
+            r.duplicateWindowSteps = trunc;
+          }
+        }
+      }
+    }
+    if (Object.keys(r).length) out.rules = r;
+  }
+
+  if (patch.opencodeRetrieval && typeof patch.opencodeRetrieval === "object") {
+    const oc = {};
+    for (const bKey of ["memories", "searches"]) {
+      if (bKey in patch.opencodeRetrieval) {
+        oc[bKey] = patch.opencodeRetrieval[bKey] === null ? null : Boolean(patch.opencodeRetrieval[bKey]);
+      }
+    }
+    for (const nKey of ["briefChars", "memoryChars", "hintChars", "timeoutMs"]) {
+      if (!(nKey in patch.opencodeRetrieval)) continue;
+      if (patch.opencodeRetrieval[nKey] === null) {
+        oc[nKey] = null;
+      } else {
+        const n = Number(patch.opencodeRetrieval[nKey]);
+        const max = nKey === "timeoutMs" ? 5000 : 2000;
+        if (Number.isFinite(n) && n >= 50 && n <= max) {
+          oc[nKey] = Math.trunc(n);
+        }
+      }
+    }
+    if (Object.keys(oc).length) out.opencodeRetrieval = oc;
+  }
+
+  return out;
+}
+
+function mergeOverrides(base = {}, patch = {}, replace = false) {
+  const next = replace ? {} : JSON.parse(JSON.stringify(base || {}));
+
+  if ("handoffNudgeSteps" in patch) {
+    if (patch.handoffNudgeSteps === null) delete next.handoffNudgeSteps;
+    else next.handoffNudgeSteps = patch.handoffNudgeSteps;
+  }
+
+  for (const group of ["hooks", "rules", "opencodeRetrieval"]) {
+    if (!patch[group]) continue;
+    const sub = { ...(next[group] || {}) };
+    for (const [k, v] of Object.entries(patch[group])) {
+      if (v === null) delete sub[k];
+      else sub[k] = v;
+    }
+    if (Object.keys(sub).length) next[group] = sub;
+    else delete next[group];
+  }
+
+  return next;
+}
+
+export function listSessionOverrides({ now = Date.now() } = {}) {
+  const raw = readJsonFileSafe(getSessionOverridesPath(), {});
+  return pruneOverrideStore(raw.sessions || {}, now);
+}
+
+export function getSessionOverride(platformOrOpts, sessionId, { now = Date.now() } = {}) {
+  const target =
+    typeof platformOrOpts === "object" && platformOrOpts !== null
+      ? resolveSessionTarget(platformOrOpts)
+      : resolveSessionTarget({ platform: platformOrOpts, sessionId });
+  if (!target.key || !target.sessionId) return null;
+  const sessions = listSessionOverrides({ now });
+  if (sessions[target.key]) return sessions[target.key];
+  const sanitizedSid = sanitizeSessionId(target.sessionId);
+  if (sanitizedSid && sanitizedSid !== target.sessionId) {
+    const altKey = `${target.platform}:${sanitizedSid}`;
+    if (sessions[altKey]) return sessions[altKey];
+  }
+  const bySanitized = Object.values(sessions).find(
+    (entry) => entry && entry.platform === target.platform && sanitizeSessionId(entry.sessionId) === sanitizedSid
+  );
+  return bySanitized || null;
+}
+
+export function mergeEffectiveConfig(globalCfg, overrides) {
+  if (!overrides || typeof overrides !== "object") return globalCfg;
+  return normalizeConfig({
+    ...globalCfg,
+    ...(overrides.handoffNudgeSteps !== undefined ? { handoffNudgeSteps: overrides.handoffNudgeSteps } : {}),
+    hooks: { ...globalCfg.hooks, ...(overrides.hooks || {}) },
+    rules: { ...globalCfg.rules, ...(overrides.rules || {}) },
+    opencodeRetrieval: { ...globalCfg.opencodeRetrieval, ...(overrides.opencodeRetrieval || {}) },
+  });
+}
+
+export function loadEffectiveConfig({ platform = "", sessionId = "", sessionKey = "", now = Date.now() } = {}) {
+  const globalCfg = loadConfig();
+  const target = resolveSessionTarget({ platform, sessionId, sessionKey });
+  if (!target.sessionId) return globalCfg;
+  const record = getSessionOverride(target.platform, target.sessionId, { now });
+  if (!record?.overrides) return globalCfg;
+  return mergeEffectiveConfig(globalCfg, record.overrides);
+}
+
+export function saveSessionOverride(targetOpts = {}, patch = {}, { replace = false, now = Date.now() } = {}) {
+  const target = resolveSessionTarget(targetOpts);
+  if (!target.key || !target.sessionId) {
+    throw new Error("sessionId or sessionKey is required");
+  }
+  const cleanPatch = sanitizeOverridePatch(patch);
+  const storePath = getSessionOverridesPath();
+  const raw = readJsonFileSafe(storePath, {});
+  const sessions = pruneOverrideStore(raw.sessions || {}, now);
+  const existing = sessions[target.key];
+  const nextOverrides = mergeOverrides(existing?.overrides, cleanPatch, replace);
+
+  if (Object.keys(nextOverrides).length === 0) {
+    delete sessions[target.key];
+  } else {
+    sessions[target.key] = {
+      key: target.key,
+      platform: target.platform,
+      sessionId: target.sessionId,
+      updatedAt: now,
+      overrides: nextOverrides,
+    };
+  }
+
+  const capped = Object.fromEntries(
+    Object.entries(sessions)
+      .sort((a, b) => Number(b[1]?.updatedAt || 0) - Number(a[1]?.updatedAt || 0))
+      .slice(0, 200)
+  );
+  atomicWriteText(storePath, JSON.stringify({ sessions: capped }, null, 2) + "\n");
+  const globalCfg = loadConfig();
+  const stored = capped[target.key] || null;
+  return {
+    key: target.key,
+    platform: target.platform,
+    sessionId: target.sessionId,
+    overrides: stored?.overrides || null,
+    effectiveConfig: mergeEffectiveConfig(globalCfg, stored?.overrides),
+  };
+}
+
+export function clearSessionOverride(targetOpts = {}, { now = Date.now() } = {}) {
+  const target = resolveSessionTarget(targetOpts);
+  if (!target.key || !target.sessionId) return { cleared: false, key: target.key || "" };
+  const storePath = getSessionOverridesPath();
+  const raw = readJsonFileSafe(storePath, {});
+  const sessions = pruneOverrideStore(raw.sessions || {}, now);
+  let cleared = false;
+  if (target.key in sessions) {
+    delete sessions[target.key];
+    cleared = true;
+  }
+  const sanitizedSid = sanitizeSessionId(target.sessionId);
+  const altKey = `${target.platform}:${sanitizedSid}`;
+  if (sanitizedSid && altKey in sessions) {
+    delete sessions[altKey];
+    cleared = true;
+  }
+  for (const [k, entry] of Object.entries(sessions)) {
+    if (entry && entry.platform === target.platform && sanitizeSessionId(entry.sessionId) === sanitizedSid) {
+      delete sessions[k];
+      cleared = true;
+    }
+  }
+  if (cleared || Object.keys(raw.sessions || {}).length !== Object.keys(sessions).length) {
+    atomicWriteText(storePath, JSON.stringify({ sessions }, null, 2) + "\n");
+  }
+  return { cleared, key: target.key };
+}
+
+export function touchActiveSession(platform, sessionId, { repoId = "", now = Date.now() } = {}) {
+  const sid = String(sessionId || "").trim();
+  const plat = String(platform || "unknown").trim().toLowerCase() || "unknown";
+  if (!sid || sid === "mcp") return;
+  const key = `${plat}:${sid}`;
+  const filePath = getActiveSessionsPath();
+  const raw = readJsonFileSafe(filePath, {});
+  const sessions = raw.sessions && typeof raw.sessions === "object" ? { ...raw.sessions } : {};
+  const existing = sessions[key];
+  if (existing && now - Number(existing.lastSeenAt || 0) < ACTIVE_SESSION_TOUCH_MS && (!repoId || existing.repoId === repoId)) {
+    return;
+  }
+  sessions[key] = {
+    key,
+    platform: plat,
+    sessionId: sid,
+    repoId: repoId || existing?.repoId || "",
+    lastSeenAt: now,
+  };
+  const valid = Object.entries(sessions)
+    .filter(([, entry]) => entry && now - Number(entry.lastSeenAt || 0) <= SESSION_OVERRIDE_TTL_MS)
+    .sort((a, b) => Number(b[1]?.lastSeenAt || 0) - Number(a[1]?.lastSeenAt || 0))
+    .slice(0, 100);
+  try {
+    atomicWriteText(filePath, JSON.stringify({ sessions: Object.fromEntries(valid) }, null, 2) + "\n");
+  } catch {
+    // fail open
+  }
+}
+
+export function listActiveSessions({ now = Date.now() } = {}) {
+  const raw = readJsonFileSafe(getActiveSessionsPath(), {});
+  const sessions = raw.sessions && typeof raw.sessions === "object" ? raw.sessions : {};
+  return Object.values(sessions)
+    .filter((entry) => entry && entry.sessionId && now - Number(entry.lastSeenAt || 0) <= SESSION_OVERRIDE_TTL_MS)
+    .sort((a, b) => Number(b.lastSeenAt || 0) - Number(a.lastSeenAt || 0));
+}
+
+export function resolveLatestSessionId(platform, { now = Date.now(), maxAgeMs = 24 * 60 * 60 * 1000 } = {}) {
+  const plat = String(platform || "").trim().toLowerCase();
+  const list = listActiveSessions({ now });
+  for (const entry of list) {
+    if (plat && entry.platform !== plat) continue;
+    if (now - Number(entry.lastSeenAt || 0) <= maxAgeMs) return entry.sessionId;
+  }
+  return "";
+}
+
+export const CONFIGURE_TOOL_PROPERTIES = {
+  qdrant_url: { type: "string", description: "Optional new Qdrant URL (e.g. http://127.0.0.1:6333)." },
+  qdrant_api_key: { type: "string", description: "Optional Qdrant API key." },
+  embed_provider: { type: "string", description: "Optional: auto|ollama|openai|builtin." },
+  ollama_url: { type: "string" },
+  ollama_model: { type: "string" },
+  scope: {
+    type: "string",
+    enum: ["global", "session"],
+    description: "Apply rule/hook changes to 'global' (whole plugin, default) or 'session' (current or specified session).",
+  },
+  session_id: {
+    type: "string",
+    description: "Optional session / conversation ID when scope is 'session' (auto-detected if omitted).",
+  },
+  reset_session: {
+    type: "boolean",
+    description: "If true, clear per-session overrides for the target session and revert to global defaults.",
+  },
+  rules_enabled: {
+    type: "boolean",
+    description: "Master switch: false pauses all plugin rules and hooks; true re-enables them.",
+  },
+  rtk_enabled: {
+    type: "boolean",
+    description: "Enable or disable RTK command rewriting and embedded output compression.",
+  },
+  large_file_block: {
+    type: "boolean",
+    description: "Enable or disable blocking large unbounded file reads.",
+  },
+  large_file_max_lines: {
+    type: "integer",
+    description: "Line threshold for large-file read blocking (default 400, e.g. 4000; 0 disables large-file blocking).",
+  },
+  duplicate_read_block: {
+    type: "boolean",
+    description: "Enable or disable blocking duplicate unchanged file reads.",
+  },
+  duplicate_window_steps: {
+    type: "integer",
+    description: "Step/call window for duplicate read blocking (default 48; 0 disables duplicate blocking).",
+  },
+  handoff_nudge_steps: {
+    type: "integer",
+    description: "Step threshold for long-session handoff nudges (default 120).",
+  },
+  hooks: {
+    type: "object",
+    description:
+      "Optional partial map of hook toggles: sessionBrief, codeHints, readGuard, bashReadGuard, rtkRewrite, postEditIndex, handoffNudge (null unsets in session scope).",
+  },
+  rules: {
+    type: "object",
+    description:
+      "Optional partial map of rule settings: enabled, largeFileBlock, largeFileMaxLines, duplicateReadBlock, duplicateWindowSteps (null unsets in session scope).",
+  },
+  test_only: { type: "boolean", description: "If true, test Qdrant connection without saving." },
+};
+
+export function applyConfigureArgs(
+  args = {},
+  { platform = "", detectedSessionId = "", sessionIdSource = "" } = {}
+) {
+  const scope =
+    String(args.scope || "").toLowerCase() === "session" || args.reset_session === true ? "session" : "global";
+
+  const globalPatch = {};
+  if (args.qdrant_url !== undefined) globalPatch.qdrantUrl = args.qdrant_url;
+  if (args.qdrant_api_key !== undefined) globalPatch.qdrantApiKey = args.qdrant_api_key;
+  if (args.embed_provider !== undefined) globalPatch.embedProvider = args.embed_provider;
+  if (args.ollama_url !== undefined) globalPatch.ollamaUrl = args.ollama_url;
+  if (args.ollama_model !== undefined) globalPatch.ollamaModel = args.ollama_model;
+
+  const rulePatch = {};
+  if (args.handoff_nudge_steps !== undefined) {
+    rulePatch.handoffNudgeSteps = args.handoff_nudge_steps;
+  }
+
+  const hooksPatch = args.hooks && typeof args.hooks === "object" ? { ...args.hooks } : {};
+  if (args.rtk_enabled !== undefined) {
+    hooksPatch.rtkRewrite = args.rtk_enabled;
+  }
+  if (Object.keys(hooksPatch).length) rulePatch.hooks = hooksPatch;
+
+  const rulesObj = args.rules && typeof args.rules === "object" ? { ...args.rules } : {};
+  if (args.rules_enabled !== undefined) rulesObj.enabled = args.rules_enabled;
+  if (args.large_file_block !== undefined) rulesObj.largeFileBlock = args.large_file_block;
+  if (args.large_file_max_lines !== undefined) {
+    if (args.large_file_max_lines === null) {
+      rulesObj.largeFileMaxLines = null;
+    } else {
+      const n = Math.trunc(Number(args.large_file_max_lines));
+      if (Number.isFinite(n) && n === 0) {
+        if (args.large_file_block === undefined) rulesObj.largeFileBlock = false;
+      } else if (Number.isFinite(n) && n > 0) {
+        rulesObj.largeFileMaxLines = n;
+        if (args.large_file_block === undefined) rulesObj.largeFileBlock = true;
+      }
+    }
+  }
+  if (args.duplicate_read_block !== undefined) rulesObj.duplicateReadBlock = args.duplicate_read_block;
+  if (args.duplicate_window_steps !== undefined) {
+    if (args.duplicate_window_steps === null) {
+      rulesObj.duplicateWindowSteps = null;
+    } else {
+      const n = Math.trunc(Number(args.duplicate_window_steps));
+      if (Number.isFinite(n) && n === 0) {
+        if (args.duplicate_read_block === undefined) rulesObj.duplicateReadBlock = false;
+      } else if (Number.isFinite(n) && n > 0) {
+        rulesObj.duplicateWindowSteps = n;
+        if (args.duplicate_read_block === undefined) rulesObj.duplicateReadBlock = true;
+      }
+    }
+  }
+  if (Object.keys(rulesObj).length) rulePatch.rules = rulesObj;
+
+  if (scope === "session") {
+    let targetSessionId = "";
+    let resolvedSource = "";
+    if (typeof args.session_id === "string" && args.session_id.trim()) {
+      targetSessionId = args.session_id.trim();
+      resolvedSource = "arg";
+    } else if (detectedSessionId && detectedSessionId !== "mcp") {
+      targetSessionId = detectedSessionId;
+      resolvedSource = sessionIdSource || "env";
+    } else {
+      const latest = resolveLatestSessionId(platform);
+      if (latest) {
+        targetSessionId = latest;
+        resolvedSource = "latest_active";
+      }
+    }
+
+    if (!targetSessionId) {
+      return {
+        error:
+          "Could not determine active session_id. Pass session_id explicitly (e.g. your Conversation ID) or select a session in the Web Config UI.",
+      };
+    }
+
+    const globalConfig = Object.keys(globalPatch).length ? saveConfig(globalPatch) : loadConfig();
+    if (args.reset_session) {
+      const res = clearSessionOverride({ platform, sessionId: targetSessionId });
+      return {
+        scope: "session",
+        sessionKey: res.key,
+        sessionId: targetSessionId,
+        sessionIdSource: resolvedSource,
+        reset: true,
+        globalConfig,
+        sessionOverrides: null,
+        effectiveConfig: globalConfig,
+      };
+    }
+
+    if (Object.keys(rulePatch).length) {
+      const res = saveSessionOverride({ platform, sessionId: targetSessionId }, rulePatch);
+      return {
+        scope: "session",
+        sessionKey: res.key,
+        sessionId: targetSessionId,
+        sessionIdSource: resolvedSource,
+        globalConfig,
+        sessionOverrides: res.overrides,
+        effectiveConfig: res.effectiveConfig,
+      };
+    }
+
+    const existing = getSessionOverride(platform, targetSessionId);
+    return {
+      scope: "session",
+      sessionKey: parseSessionKey(targetSessionId, platform).key,
+      sessionId: targetSessionId,
+      sessionIdSource: resolvedSource,
+      globalConfig,
+      sessionOverrides: existing?.overrides || null,
+      effectiveConfig: loadEffectiveConfig({ platform, sessionId: targetSessionId }),
+    };
+  }
+
+  const mergedGlobal = { ...globalPatch, ...rulePatch };
+  const globalConfig = Object.keys(mergedGlobal).length ? saveConfig(mergedGlobal) : loadConfig();
+  return {
+    scope: "global",
+    globalConfig,
+    sessionOverrides: null,
+    effectiveConfig: globalConfig,
+  };
 }
