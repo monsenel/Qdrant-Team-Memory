@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { expandUser, isPathAllowed, loadConfig } from "../core/config.js";
+import { expandUser, isPathAllowed, loadEffectiveConfig, shouldRunHook } from "../core/config.js";
 
 function done() {
   process.exit(0);
@@ -46,8 +46,11 @@ async function main() {
     done();
   }
 
-  const cfg = loadConfig();
-  if (!cfg.hooks.postEditIndex) done();
+  const sessId = String(
+    payload.session_id || payload.sessionId || process.env.CLAUDE_SESSION_ID || "default"
+  );
+  const cfg = loadEffectiveConfig({ platform: "zcode", sessionId: sessId });
+  if (!shouldRunHook(cfg, "postEditIndex")) done();
 
   const toolName = String(payload.tool_name || payload.toolName || "");
   const input = payload.tool_input || payload.toolInput || {};
@@ -59,9 +62,7 @@ async function main() {
   const hookEnv = {
     ...process.env,
     QDRANT_TM_PLATFORM: "zcode",
-    QDRANT_TM_SESSION_ID: String(
-      payload.session_id || payload.sessionId || process.env.CLAUDE_SESSION_ID || "default"
-    ),
+    QDRANT_TM_SESSION_ID: sessId,
   };
 
   if (/^(ApplyPatch|apply_patch)$/i.test(toolName)) {

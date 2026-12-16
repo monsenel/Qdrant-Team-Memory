@@ -4,7 +4,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { isPathAllowed, loadConfig } from "../core/config.js";
+import {
+  areRulesEnabled,
+  isPathAllowed,
+  loadEffectiveConfig,
+  shouldRunHook,
+  touchActiveSession,
+} from "../core/config.js";
 import { codeHints, computeRepoId, recentMemories, resolveRepoRoot } from "../core/store.js";
 
 const TRIVIAL_RE =
@@ -47,8 +53,14 @@ async function main() {
     noop();
   }
 
-  const cfg = loadConfig();
-  if (!cfg.hooks.codeHints) noop();
+  const rawConvId = String(
+    payload.session_id || payload.sessionId || process.env.CLAUDE_SESSION_ID || "default"
+  );
+  touchActiveSession("zcode", rawConvId);
+  const cfg = loadEffectiveConfig({ platform: "zcode", sessionId: rawConvId });
+  if (!areRulesEnabled(cfg) || (!shouldRunHook(cfg, "codeHints") && !shouldRunHook(cfg, "handoffNudge"))) {
+    noop();
+  }
 
   const rawRepo =
     payload.cwd ||
@@ -63,9 +75,7 @@ async function main() {
   const repoRoot = resolveRepoRoot(rawRepo);
   if (!isPathAllowed(repoRoot).allowed) noop();
 
-  const convId = String(
-    payload.session_id || payload.sessionId || process.env.CLAUDE_SESSION_ID || "default"
-  ).replace(/[^a-zA-Z0-9._-]/g, "_");
+  const convId = rawConvId.replace(/[^a-zA-Z0-9._-]/g, "_");
   const statePath = path.join(os.tmpdir(), `zcode-tm-prompt-${convId}.json`);
   const state = loadState(statePath);
   state.turns = Number(state.turns || 0) + 1;
@@ -74,7 +84,7 @@ async function main() {
   const prompt = String(payload.prompt || payload.user_prompt || payload.input || "").trim();
   const promptHash = prompt ? crypto.createHash("sha1").update(prompt, "utf8").digest("hex") : "";
 
-  if (promptHash && promptHash !== state.last_prompt_hash) {
+  if (shouldRunHook(cfg, "codeHints") && promptHash && promptHash !== state.last_prompt_hash) {
     state.last_prompt_hash = promptHash;
     if (prompt.length >= 15 && !prompt.startsWith("/") && !TRIVIAL_RE.test(prompt)) {
       try {
@@ -92,7 +102,11 @@ async function main() {
     }
   }
 
-  if (state.turns >= 25 && !state.nudged) {
+  const turnThreshold =
+    Number(cfg.handoffNudgeSteps || 120) === 120
+      ? 25
+      : Math.max(2, Math.round(Number(cfg.handoffNudgeSteps || 120) / 5));
+  if (shouldRunHook(cfg, "handoffNudge") && state.turns >= turnThreshold && !state.nudged) {
     state.nudged = true;
     try {
       const repoId = computeRepoId(repoRoot);

@@ -6,15 +6,18 @@ import { fileURLToPath } from "node:url";
 
 import { buildFileSkeleton } from "../core/chunker.js";
 import { chooseCommandRewrite, bashReadGuardPaths } from "../core/compressor.js";
-import { isPathAllowed, loadConfig } from "../core/config.js";
+import {
+  getReadGuardPolicy,
+  isPathAllowed,
+  loadEffectiveConfig,
+  shouldRunHook,
+} from "../core/config.js";
 import { computeRepoId, resolveRepoRoot } from "../core/store.js";
 import { recordEvent } from "../core/telemetry.js";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const COMPRESS_BIN = path.resolve(HERE, "../bin/tm-compress.mjs");
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
-const DUPLICATE_WINDOW_STEPS = 48;
-const LARGE_LINE_THRESHOLD = 400;
 
 function allow(overwriteCmd = null) {
   const out = { decision: "allow" };
@@ -83,7 +86,7 @@ function formatSkeleton(filePath, text) {
   return skel;
 }
 
-function checkBashReadGuard(cmd, baseCwd, payload, convId) {
+function checkBashReadGuard(cmd, baseCwd, payload, convId, rg) {
   const paths = bashReadGuardPaths(cmd, baseCwd);
   if (!paths.length) return;
   const statePath = path.join(os.tmpdir(), `agy-tm-read-${convId}.json`);
@@ -112,10 +115,11 @@ function checkBashReadGuard(cmd, baseCwd, payload, convId) {
     const prev = state.reads[key];
 
     if (
+      rg.duplicateReadBlock &&
       prev &&
       prev.mtime === stat.mtimeMs &&
       stepIdx - Number(prev.step ?? -999) >= 0 &&
-      stepIdx - Number(prev.step ?? -999) <= DUPLICATE_WINDOW_STEPS
+      stepIdx - Number(prev.step ?? -999) <= rg.duplicateWindowSteps
     ) {
       const delta = stepIdx - Number(prev.step ?? stepIdx);
       delete state.reads[key];
@@ -147,15 +151,15 @@ function checkBashReadGuard(cmd, baseCwd, payload, convId) {
     }
 
     if (!Array.isArray(state.warned_large)) state.warned_large = [];
-    if (isText && !state.warned_large.includes(resolved)) {
+    if (rg.largeFileBlock && isText && !state.warned_large.includes(resolved)) {
       const text = rawBytes.toString("utf8");
       const lineCount = text.split(/\r?\n/).length;
-      if (lineCount > LARGE_LINE_THRESHOLD) {
+      if (lineCount > rg.largeFileMaxLines) {
         state.warned_large.push(resolved);
         if (state.warned_large.length > 80) state.warned_large = state.warned_large.slice(-60);
         saveState(statePath, state);
         const skel = formatSkeleton(resolved, text);
-        let msg = `Large unbounded bash read (${lineCount} lines) of ${path.basename(
+        let msg = `Large unbounded bash read (${lineCount} lines > ${rg.largeFileMaxLines}) of ${path.basename(
           resolved
         )}. Use get_symbol or bounded sed/head/tail (retry is allowed):`;
         if (skel) msg = `${msg}\n${skel}`;
@@ -195,17 +199,19 @@ async function main() {
     allow();
   }
 
-  const cfg = loadConfig();
+  const rawConvId = String(payload.conversationId || "default");
+  const cfg = loadEffectiveConfig({ platform: "antigravity", sessionId: rawConvId });
   const args = payload?.toolCall?.args || {};
   const cmd = String(args.CommandLine || "").trim();
-  const convId = String(payload.conversationId || "default").replace(/[^a-zA-Z0-9._-]/g, "_");
+  const convId = rawConvId.replace(/[^a-zA-Z0-9._-]/g, "_");
   const baseCwd = args.Cwd || payload.cwd || payload.workspacePaths?.[0] || process.cwd();
 
-  if (cfg.hooks.readGuard && cfg.hooks.bashReadGuard && cmd) {
-    checkBashReadGuard(cmd, baseCwd, payload, convId);
+  const rg = getReadGuardPolicy(cfg, { isBash: true });
+  if (rg.active && cmd) {
+    checkBashReadGuard(cmd, baseCwd, payload, convId, rg);
   }
 
-  if (!cfg.hooks.rtkRewrite) allow();
+  if (!shouldRunHook(cfg, "rtkRewrite")) allow();
 
   const chosen = chooseCommandRewrite(cmd, {
     platform: "antigravity",

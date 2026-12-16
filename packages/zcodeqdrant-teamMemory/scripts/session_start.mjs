@@ -4,7 +4,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { isPathAllowed, loadConfig } from "../core/config.js";
+import {
+  isPathAllowed,
+  loadEffectiveConfig,
+  shouldRunHook,
+  touchActiveSession,
+} from "../core/config.js";
 import {
   formatSessionBrief,
   getRepoContext,
@@ -32,8 +37,12 @@ async function main() {
     failOpen();
   }
 
-  const cfg = loadConfig();
-  if (!cfg.hooks.sessionBrief) failOpen();
+  const sessId = String(
+    payload.session_id || payload.sessionId || process.env.CLAUDE_SESSION_ID || "default"
+  );
+  touchActiveSession("zcode", sessId);
+  const cfg = loadEffectiveConfig({ platform: "zcode", sessionId: sessId });
+  if (!shouldRunHook(cfg, "sessionBrief")) failOpen();
 
   const rawRepo =
     payload.cwd ||
@@ -49,12 +58,9 @@ async function main() {
   if (!isPathAllowed(repoRoot).allowed) failOpen();
 
   let queued = false;
-  const sessId = String(
-    payload.session_id || payload.sessionId || process.env.CLAUDE_SESSION_ID || "default"
-  );
   const t0 = Date.now();
   try {
-    if (cfg.hooks.postEditIndex) {
+    if (shouldRunHook(cfg, "postEditIndex")) {
       const bgScript = path.resolve(
         path.dirname(fileURLToPath(import.meta.url)),
         "../bin/bg-index.mjs"

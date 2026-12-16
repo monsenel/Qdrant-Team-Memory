@@ -2,7 +2,12 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { getConfigPath, loadConfig, saveConfig } from "../core/config.js";
+import {
+  CONFIGURE_TOOL_PROPERTIES,
+  applyConfigureArgs,
+  getConfigPath,
+  loadConfig,
+} from "../core/config.js";
 import { ensureDetachedConfigUi } from "../core/http-api.js";
 import {
   getHealth,
@@ -92,17 +97,10 @@ const TOOLS = [
   {
     name: "configure_team_memory",
     description:
-      "Inspect or update Qdrant / embedding settings, or retrieve the local Web Config UI URL (http://127.0.0.1:<configUiPort>).",
+      "Inspect or update Qdrant / embedding settings, hook toggles, rule thresholds (e.g. large_file_max_lines, rtk_enabled, rules_enabled) globally or per-session, or retrieve the local Web Config UI URL.",
     inputSchema: {
       type: "object",
-      properties: {
-        qdrant_url: { type: "string", description: "Optional new Qdrant URL (e.g. http://127.0.0.1:6333)." },
-        qdrant_api_key: { type: "string", description: "Optional Qdrant API key." },
-        embed_provider: { type: "string", description: "Optional: auto|ollama|openai|builtin." },
-        ollama_url: { type: "string" },
-        ollama_model: { type: "string" },
-        test_only: { type: "boolean", description: "If true, test Qdrant connection without saving." },
-      },
+      properties: CONFIGURE_TOOL_PROPERTIES,
     },
   },
 ];
@@ -161,22 +159,29 @@ async function handleToolCall(toolName, args = {}) {
           ...tested,
         };
       }
-      const patch = {};
-      if (args.qdrant_url !== undefined) patch.qdrantUrl = args.qdrant_url;
-      if (args.qdrant_api_key !== undefined) patch.qdrantApiKey = args.qdrant_api_key;
-      if (args.embed_provider !== undefined) patch.embedProvider = args.embed_provider;
-      if (args.ollama_url !== undefined) patch.ollamaUrl = args.ollama_url;
-      if (args.ollama_model !== undefined) patch.ollamaModel = args.ollama_model;
-      const updated = Object.keys(patch).length ? saveConfig(patch) : cfg;
+      const envSid = process.env.ZCODE_SESSION_ID || process.env.CLAUDE_SESSION_ID || "";
+      const applied = applyConfigureArgs(args, {
+        platform: "zcode",
+        detectedSessionId: envSid,
+        sessionIdSource: envSid ? "env" : "",
+      });
+      if (applied.error) return applied;
+      const updated = applied.globalConfig;
       const health = await getHealth(updated);
+      const mask = (c) => ({
+        ...c,
+        qdrantApiKey: c.qdrantApiKey ? "***" : "",
+        openaiApiKey: c.openaiApiKey ? "***" : "",
+      });
       return {
         configUiUrl: `http://127.0.0.1:${updated.configUiPort}`,
         configPath: getConfigPath(),
-        config: {
-          ...updated,
-          qdrantApiKey: updated.qdrantApiKey ? "***" : "",
-          openaiApiKey: updated.openaiApiKey ? "***" : "",
-        },
+        scope: applied.scope,
+        ...(applied.sessionKey ? { sessionKey: applied.sessionKey, sessionId: applied.sessionId, sessionIdSource: applied.sessionIdSource } : {}),
+        ...(applied.reset ? { reset: true } : {}),
+        sessionOverrides: applied.sessionOverrides,
+        config: mask(updated),
+        effectiveConfig: mask(applied.effectiveConfig),
         health,
       };
     }
