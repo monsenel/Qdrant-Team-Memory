@@ -4,7 +4,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { isPathAllowed, loadConfig } from "../core/config.js";
+import {
+  areRulesEnabled,
+  isPathAllowed,
+  loadEffectiveConfig,
+  shouldRunHook,
+  touchActiveSession,
+} from "../core/config.js";
 import { computeRepoId, resolveRepoRoot, searchCode } from "../core/store.js";
 import { recordEvent } from "../core/telemetry.js";
 
@@ -54,8 +60,12 @@ async function main() {
     noop();
   }
 
-  const cfg = loadConfig();
-  if (!cfg.hooks.codeHints) noop();
+  const convId = String(payload.session_id || payload.conversationId || "");
+  touchActiveSession("codex", convId || "default");
+  const cfg = loadEffectiveConfig({ platform: "codex", sessionId: convId || "default" });
+  if (!areRulesEnabled(cfg) || (!shouldRunHook(cfg, "codeHints") && !shouldRunHook(cfg, "handoffNudge"))) {
+    noop();
+  }
 
   const rawRepo = payload.cwd || payload.workspace || "";
   if (!rawRepo || !fs.existsSync(rawRepo) || !fs.statSync(rawRepo).isDirectory()) {
@@ -65,7 +75,6 @@ async function main() {
   const repoRoot = resolveRepoRoot(rawRepo);
   if (!isPathAllowed(repoRoot).allowed) noop();
 
-  const convId = String(payload.session_id || payload.conversationId || "");
   const sessionKey = crypto.createHash("sha256").update(convId).digest("hex");
   const statePath = convId ? path.join(os.tmpdir(), `codex-tm-prompt-${sessionKey}.json`) : null;
   // Carry the handoff counter forward for sessions that predate hashed state filenames.
@@ -81,7 +90,7 @@ async function main() {
   const started = Date.now();
   let hintBlock = "";
   let emittedCount = 0;
-  if (prompt.length >= 15 && !prompt.startsWith("/") && !TRIVIAL_RE.test(prompt)) {
+  if (shouldRunHook(cfg, "codeHints") && prompt.length >= 15 && !prompt.startsWith("/") && !TRIVIAL_RE.test(prompt)) {
     try {
       const res = await Promise.race([
         searchCode(repoRoot, prompt.slice(0, 500), 4, cfg, { skipEvent: true }),
@@ -109,7 +118,11 @@ async function main() {
   }
 
   let nudge = "";
-  if (state.turns >= 25 && !state.nudged) {
+  const turnThreshold =
+    Number(cfg.handoffNudgeSteps || 120) === 120
+      ? 25
+      : Math.max(2, Math.round(Number(cfg.handoffNudgeSteps || 120) / 5));
+  if (shouldRunHook(cfg, "handoffNudge") && state.turns >= turnThreshold && !state.nudged) {
     state.nudged = true;
     nudge = `[team-memory] Session reached ${state.turns} turns — consider saving a concise handoff via save_memory before starting a fresh thread.`;
   }

@@ -4,7 +4,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { isPathAllowed, loadConfig } from "../core/config.js";
+import {
+  isPathAllowed,
+  loadEffectiveConfig,
+  shouldRunHook,
+  touchActiveSession,
+} from "../core/config.js";
 import {
   buildCompactBrief,
   resolveRepoRoot,
@@ -30,8 +35,10 @@ async function main() {
     failOpen();
   }
 
-  const cfg = loadConfig();
-  if (!cfg.hooks.sessionBrief) failOpen();
+  const convId = String(payload.conversationId || "default");
+  touchActiveSession("antigravity", convId);
+  const cfg = loadEffectiveConfig({ platform: "antigravity", sessionId: convId });
+  if (!shouldRunHook(cfg, "sessionBrief")) failOpen();
 
   const workspacePaths = payload.workspacePaths || [];
   const rawRepo = workspacePaths[0] || payload.cwd || "";
@@ -45,9 +52,8 @@ async function main() {
   }
 
   let brief = "";
-  const convId = String(payload.conversationId || "default");
   try {
-    if (cfg.hooks.postEditIndex) {
+    if (shouldRunHook(cfg, "postEditIndex")) {
       const bgScript = path.resolve(
         path.dirname(fileURLToPath(import.meta.url)),
         "../bin/bg-index.mjs"

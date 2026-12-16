@@ -4,7 +4,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { isPathAllowed, loadConfig } from "../core/config.js";
+import {
+  isPathAllowed,
+  loadEffectiveConfig,
+  shouldRunHook,
+  touchActiveSession,
+} from "../core/config.js";
 import { computeRepoId, recentMemories, resolveRepoRoot } from "../core/store.js";
 import { recordEvent } from "../core/telemetry.js";
 
@@ -30,8 +35,10 @@ async function main() {
     failOpen();
   }
 
-  const cfg = loadConfig();
-  if (!cfg.hooks.sessionBrief) failOpen();
+  const sessId = String(payload.session_id || payload.conversationId || "default");
+  touchActiveSession("codex", sessId);
+  const cfg = loadEffectiveConfig({ platform: "codex", sessionId: sessId });
+  if (!shouldRunHook(cfg, "sessionBrief")) failOpen();
 
   const rawRepo = payload.cwd || payload.workspace || "";
   if (!rawRepo || !fs.existsSync(rawRepo) || !fs.statSync(rawRepo).isDirectory()) {
@@ -41,11 +48,10 @@ async function main() {
   const repoRoot = resolveRepoRoot(rawRepo);
   if (!isPathAllowed(repoRoot).allowed) failOpen();
 
-  const sessId = String(payload.session_id || payload.conversationId || "default");
   const repoId = computeRepoId(repoRoot);
   const t0 = Date.now();
   try {
-    if (cfg.hooks.postEditIndex) {
+    if (shouldRunHook(cfg, "postEditIndex")) {
       const bgScript = path.resolve(
         path.dirname(fileURLToPath(import.meta.url)),
         "../bin/bg-index.mjs"

@@ -6,7 +6,13 @@ import { fileURLToPath } from "node:url";
 
 import { buildFileSkeleton } from "../core/chunker.js";
 import { chooseCommandRewrite, bashReadGuardPaths } from "../core/compressor.js";
-import { expandUser, isPathAllowed, loadConfig } from "../core/config.js";
+import {
+  expandUser,
+  getReadGuardPolicy,
+  isPathAllowed,
+  loadEffectiveConfig,
+  shouldRunHook,
+} from "../core/config.js";
 import { computeRepoId, resolveRepoRoot } from "../core/store.js";
 import { recordEvent } from "../core/telemetry.js";
 
@@ -14,8 +20,6 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const COMPRESS_BIN = path.resolve(HERE, "../bin/tm-compress.mjs");
 
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
-const DUPLICATE_WINDOW_CALLS = 48;
-const LARGE_LINE_THRESHOLD = 400;
 
 function allow(updatedInput = null) {
   const out = { continue: true };
@@ -77,7 +81,8 @@ async function main() {
     allow();
   }
 
-  const cfg = loadConfig();
+  const rawSessId = String(payload.session_id || payload.conversationId || "default");
+  const cfg = loadEffectiveConfig({ platform: "codex", sessionId: rawSessId });
   const toolName = String(payload.tool_name || payload.toolName || "");
   const input = payload.tool_input || payload.toolInput || {};
 
@@ -96,11 +101,9 @@ async function main() {
     const baseCwd = payload.cwd || process.cwd();
 
     // Check bash file-read guard first
-    if (cfg.hooks.readGuard && cfg.hooks.bashReadGuard) {
-      const sessId = String(payload.session_id || payload.conversationId || "default").replace(
-        /[^a-zA-Z0-9._-]/g,
-        "_"
-      );
+    const bashRg = getReadGuardPolicy(cfg, { isBash: true });
+    if (bashRg.active) {
+      const sessId = rawSessId.replace(/[^a-zA-Z0-9._-]/g, "_");
       const statePath = path.join(os.tmpdir(), `codex-tm-read-${sessId}.json`);
       const state = loadState(statePath);
       state.step = Number(state.step || 0) + 1;
@@ -120,10 +123,11 @@ async function main() {
           const prev = state.reads[key];
 
           if (
+            bashRg.duplicateReadBlock &&
             prev &&
             prev.mtime === stat.mtimeMs &&
             state.step - Number(prev.step ?? -999) >= 0 &&
-            state.step - Number(prev.step ?? -999) <= DUPLICATE_WINDOW_CALLS
+            state.step - Number(prev.step ?? -999) <= bashRg.duplicateWindowSteps
           ) {
             const delta = state.step - Number(prev.step ?? state.step);
             delete state.reads[key];
@@ -144,13 +148,13 @@ async function main() {
           }
 
           if (!Array.isArray(state.warned_large)) state.warned_large = [];
-          if (stat.size <= MAX_FILE_BYTES && !state.warned_large.includes(resolved)) {
+          if (bashRg.largeFileBlock && stat.size <= MAX_FILE_BYTES && !state.warned_large.includes(resolved)) {
             try {
               const rawBytes = fs.readFileSync(resolved);
               if (!rawBytes.subarray(0, 8192).includes(0)) {
                 const text = rawBytes.toString("utf8");
                 const lineCount = text.split(/\r?\n/).length;
-                if (lineCount > LARGE_LINE_THRESHOLD) {
+                if (lineCount > bashRg.largeFileMaxLines) {
                   state.warned_large.push(resolved);
                   if (state.warned_large.length > 80) state.warned_large = state.warned_large.slice(-60);
                   saveState(statePath, state);
@@ -167,7 +171,7 @@ async function main() {
                     ok: true,
                   });
                   deny(
-                    `Large unbounded bash read (${lineCount} lines) of ${path.basename(
+                    `Large unbounded bash read (${lineCount} lines > ${bashRg.largeFileMaxLines}) of ${path.basename(
                       resolved
                     )}. Use get_symbol or bounded read/sed instead (retry if full file is required):\n${skel}`
                   );
@@ -187,8 +191,8 @@ async function main() {
       }
     }
 
-    if (!cfg.hooks.rtkRewrite) allow();
-    const sessionId = String(payload.session_id || payload.conversationId || "default");
+    if (!shouldRunHook(cfg, "rtkRewrite")) allow();
+    const sessionId = rawSessId;
     const chosen = chooseCommandRewrite(cmd, {
       platform: "codex",
       sessionId,
@@ -212,7 +216,8 @@ async function main() {
 
   // File Read guard
   if (/^(Read|read_file)$/i.test(toolName)) {
-    if (!cfg.hooks.readGuard) allow();
+    const readRg = getReadGuardPolicy(cfg, { isBash: false });
+    if (!readRg.active) allow();
     const rawFile = input.file_path || input.path || input.Path || "";
     if (!rawFile || typeof rawFile !== "string") allow();
 
@@ -233,10 +238,7 @@ async function main() {
 
     if (!isPathAllowed(resolved).allowed) allow();
 
-    const sessId = String(payload.session_id || payload.conversationId || "default").replace(
-      /[^a-zA-Z0-9._-]/g,
-      "_"
-    );
+    const sessId = rawSessId.replace(/[^a-zA-Z0-9._-]/g, "_");
     const statePath = path.join(os.tmpdir(), `codex-tm-read-${sessId}.json`);
     const state = loadState(statePath);
     state.step = Number(state.step || 0) + 1;
@@ -248,10 +250,11 @@ async function main() {
     const prev = state.reads[key];
 
     if (
+      readRg.duplicateReadBlock &&
       prev &&
       prev.mtime === stat.mtimeMs &&
       state.step - Number(prev.step ?? -999) >= 0 &&
-      state.step - Number(prev.step ?? -999) <= DUPLICATE_WINDOW_CALLS
+      state.step - Number(prev.step ?? -999) <= readRg.duplicateWindowSteps
     ) {
       const delta = state.step - Number(prev.step ?? state.step);
       delete state.reads[key];
@@ -285,10 +288,10 @@ async function main() {
     }
 
     if (!Array.isArray(state.warned_large)) state.warned_large = [];
-    if (isText && startLine === null && endLine === null && !state.warned_large.includes(resolved)) {
+    if (readRg.largeFileBlock && isText && startLine === null && endLine === null && !state.warned_large.includes(resolved)) {
       const text = rawBytes.toString("utf8");
       const lineCount = text.split(/\r?\n/).length;
-      if (lineCount > LARGE_LINE_THRESHOLD) {
+      if (lineCount > readRg.largeFileMaxLines) {
         state.warned_large.push(resolved);
         if (state.warned_large.length > 80) {
           state.warned_large = state.warned_large.slice(-60);
@@ -304,7 +307,7 @@ async function main() {
             skel = skel.slice(0, 1400);
           }
         }
-        let msg = `Large unbounded read (${lineCount} lines) of ${path.basename(
+        let msg = `Large unbounded read (${lineCount} lines > ${readRg.largeFileMaxLines}) of ${path.basename(
           resolved
         )}. Use this symbol outline + targeted offset/limit or get_symbol (retry if full file is required):`;
         if (skel) msg = `${msg}\n${skel}`;

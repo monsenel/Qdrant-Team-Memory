@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { expandUser, isPathAllowed, loadConfig } from "../core/config.js";
+import { expandUser, isPathAllowed, loadEffectiveConfig, shouldRunHook } from "../core/config.js";
 
 function done() {
   process.stdout.write("{}\n");
@@ -37,8 +37,9 @@ async function main() {
   }
 
   if (payload.error) done();
-  const cfg = loadConfig();
-  if (!cfg.hooks.postEditIndex) done();
+  const convId = String(payload.conversationId || "default");
+  const cfg = loadEffectiveConfig({ platform: "antigravity", sessionId: convId });
+  if (!shouldRunHook(cfg, "postEditIndex")) done();
 
   const args = payload?.toolCall?.args || {};
   const filePath = args.Path || args.TargetFile || args.path || args.file_path || "";

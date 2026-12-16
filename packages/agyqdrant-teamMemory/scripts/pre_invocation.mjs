@@ -4,7 +4,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { isPathAllowed, loadConfig } from "../core/config.js";
+import {
+  areRulesEnabled,
+  isPathAllowed,
+  loadEffectiveConfig,
+  shouldRunHook,
+  touchActiveSession,
+} from "../core/config.js";
 import { buildDeduplicatedHints, computeRepoId, recentMemories, resolveRepoRoot } from "../core/store.js";
 
 const STEP_MILESTONES = [180, 350];
@@ -65,7 +71,10 @@ async function main() {
     noop();
   }
 
-  const cfg = loadConfig();
+  const rawConvId = String(payload.conversationId || "default");
+  touchActiveSession("antigravity", rawConvId);
+  const cfg = loadEffectiveConfig({ platform: "antigravity", sessionId: rawConvId });
+  if (!areRulesEnabled(cfg)) noop();
 
   const workspacePaths = payload.workspacePaths || [];
   const rawRepo = workspacePaths[0] || payload.cwd || "";
@@ -76,7 +85,7 @@ async function main() {
   const repoRoot = resolveRepoRoot(rawRepo);
   if (!isPathAllowed(repoRoot).allowed) noop();
 
-  const convId = String(payload.conversationId || "default").replace(/[^a-zA-Z0-9._-]/g, "_");
+  const convId = rawConvId.replace(/[^a-zA-Z0-9._-]/g, "_");
   const statePath = path.join(os.tmpdir(), `agy-tm-inv-${convId}.json`);
   const state = loadState(statePath);
   const parts = [];
@@ -106,7 +115,7 @@ async function main() {
   if (!Array.isArray(state.recent_hint_turns)) state.recent_hint_turns = [];
   const prompt = String(payload.lastUserInput || "").trim();
   const promptHash = prompt ? crypto.createHash("sha1").update(prompt, "utf8").digest("hex") : "";
-  if (cfg.hooks.codeHints && promptHash && promptHash !== state.last_prompt_hash) {
+  if (shouldRunHook(cfg, "codeHints") && promptHash && promptHash !== state.last_prompt_hash) {
     state.last_prompt_hash = promptHash;
     try {
       const res = await Promise.race([
@@ -132,8 +141,10 @@ async function main() {
 
   const numSteps = Number(payload.initialNumSteps || 0);
   if (!Array.isArray(state.nudged_steps)) state.nudged_steps = [];
-  if (cfg.hooks.handoffNudge !== false) {
-    for (const milestone of STEP_MILESTONES) {
+  if (shouldRunHook(cfg, "handoffNudge")) {
+    const baseMilestone = Number(cfg.handoffNudgeSteps || 120);
+    const milestones = baseMilestone === 120 ? STEP_MILESTONES : [baseMilestone, baseMilestone * 2];
+    for (const milestone of milestones) {
       if (numSteps >= milestone && !state.nudged_steps.includes(milestone)) {
         state.nudged_steps.push(milestone);
         parts.push(

@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { expandUser, isPathAllowed, loadConfig } from "../core/config.js";
+import { expandUser, isPathAllowed, loadEffectiveConfig, shouldRunHook } from "../core/config.js";
 
 function done() {
   process.stdout.write(JSON.stringify({ continue: true }) + "\n");
@@ -47,8 +47,9 @@ async function main() {
     done();
   }
 
-  const cfg = loadConfig();
-  if (!cfg.hooks.postEditIndex) done();
+  const sessId = String(payload.session_id || payload.conversationId || "default");
+  const cfg = loadEffectiveConfig({ platform: "codex", sessionId: sessId });
+  if (!shouldRunHook(cfg, "postEditIndex")) done();
 
   const toolName = String(payload.tool_name || payload.toolName || "");
   const input = payload.tool_input || payload.toolInput || {};
@@ -60,7 +61,7 @@ async function main() {
   const hookEnv = {
     ...process.env,
     QDRANT_TM_PLATFORM: "codex",
-    QDRANT_TM_SESSION_ID: String(payload.session_id || payload.conversationId || "default"),
+    QDRANT_TM_SESSION_ID: sessId,
   };
 
   if (toolName === "apply_patch") {

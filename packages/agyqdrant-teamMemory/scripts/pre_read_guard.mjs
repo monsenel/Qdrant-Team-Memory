@@ -4,13 +4,16 @@ import os from "node:os";
 import path from "node:path";
 
 import { buildFileSkeleton } from "../core/chunker.js";
-import { expandUser, isPathAllowed, loadConfig } from "../core/config.js";
+import {
+  expandUser,
+  getReadGuardPolicy,
+  isPathAllowed,
+  loadEffectiveConfig,
+} from "../core/config.js";
 import { computeRepoId, resolveRepoRoot } from "../core/store.js";
 import { recordEvent } from "../core/telemetry.js";
 
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
-const DUPLICATE_WINDOW_STEPS = 48;
-const LARGE_LINE_THRESHOLD = 400;
 
 function allow() {
   process.stdout.write(JSON.stringify({ decision: "allow" }) + "\n");
@@ -72,8 +75,10 @@ async function main() {
     allow();
   }
 
-  const cfg = loadConfig();
-  if (!cfg.hooks.readGuard) allow();
+  const rawConvId = String(payload.conversationId || "default");
+  const cfg = loadEffectiveConfig({ platform: "antigravity", sessionId: rawConvId });
+  const rg = getReadGuardPolicy(cfg, { isBash: false });
+  if (!rg.active) allow();
 
   const args = payload?.toolCall?.args || {};
   const filePath = args.Path || args.AbsolutePath || args.path || "";
@@ -95,7 +100,7 @@ async function main() {
 
   if (!isPathAllowed(resolved).allowed) allow();
 
-  const convId = String(payload.conversationId || "default").replace(/[^a-zA-Z0-9._-]/g, "_");
+  const convId = rawConvId.replace(/[^a-zA-Z0-9._-]/g, "_");
   const statePath = path.join(os.tmpdir(), `agy-tm-read-${convId}.json`);
   let state = loadState(statePath);
 
@@ -112,10 +117,11 @@ async function main() {
   const prev = state.reads[key];
 
   if (
+    rg.duplicateReadBlock &&
     prev &&
     prev.mtime === stat.mtimeMs &&
     stepIdx - Number(prev.step ?? -999) >= 0 &&
-    stepIdx - Number(prev.step ?? -999) <= DUPLICATE_WINDOW_STEPS
+    stepIdx - Number(prev.step ?? -999) <= rg.duplicateWindowSteps
   ) {
     const delta = stepIdx - Number(prev.step ?? stepIdx);
     delete state.reads[key];
@@ -149,10 +155,10 @@ async function main() {
   }
 
   if (!Array.isArray(state.warned_large)) state.warned_large = [];
-  if (isText && startLine === null && endLine === null && !state.warned_large.includes(resolved)) {
+  if (rg.largeFileBlock && isText && startLine === null && endLine === null && !state.warned_large.includes(resolved)) {
     const text = rawBytes.toString("utf8");
     const lineCount = text.split(/\r?\n/).length;
-    if (lineCount > LARGE_LINE_THRESHOLD) {
+    if (lineCount > rg.largeFileMaxLines) {
       state.warned_large.push(resolved);
       saveState(statePath, state);
       let skel = buildFileSkeleton(path.basename(resolved), text);
@@ -165,7 +171,7 @@ async function main() {
           skel = skel.slice(0, 1400);
         }
       }
-      let msg = `Large unbounded read (${lineCount} lines) of ${path.basename(
+      let msg = `Large unbounded read (${lineCount} lines > ${rg.largeFileMaxLines}) of ${path.basename(
         resolved
       )}. Use this AST outline + targeted StartLine/EndLine (or retry if full file is required):`;
       if (skel) msg = `${msg}\n${skel}`;
