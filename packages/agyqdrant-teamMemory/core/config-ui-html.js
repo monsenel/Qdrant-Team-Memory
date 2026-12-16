@@ -180,6 +180,7 @@ let state = {
   tabInit: false,
   selectedPlatform: '',
   selectedSession: '',
+  configScope: '',
   evFilter: 'all',
   selectedEvent: null,
   repoFilter: '',
@@ -247,11 +248,14 @@ async function refreshAll(silent = false) {
     const q = params.size ? '?' + params : '';
     const [ov, tel] = await Promise.all([api('/overview'), api('/telemetry' + q)]);
     if (requestedSession !== state.selectedSession || requestedPlatform !== state.selectedPlatform) return;
-    if (requestedSession && !tel.currentSession) {
+    const knownSessions = ov.knownSessions || [];
+    const knownHasSess = knownSessions.some(s => s.key === requestedSession);
+    if (requestedSession && !tel.currentSession && !knownHasSess) {
       state.selectedSession = '';
       return refreshAll(silent);
     }
-    if (requestedPlatform && !tel.platforms?.some(p => p.platform === requestedPlatform)) {
+    const knownHasPlat = knownSessions.some(s => s.platform === requestedPlatform);
+    if (requestedPlatform && !tel.platforms?.some(p => p.platform === requestedPlatform) && !knownHasPlat) {
       state.selectedPlatform = '';
       state.selectedSession = '';
       return refreshAll(silent);
@@ -281,17 +285,40 @@ async function loadMemories() {
   } catch (e) { flash(e.message, true); }
 }
 
+function effectiveForScope(scopeKey) {
+  const ov = state.overview || {};
+  const g = ov.config || {};
+  const rec = scopeKey ? (ov.sessionOverrides || {})[scopeKey] : null;
+  const o = rec?.overrides || {};
+  return {
+    cfg: {
+      ...g,
+      handoffNudgeSteps: o.handoffNudgeSteps ?? g.handoffNudgeSteps ?? 120,
+      rules: { ...(g.rules || {}), ...(o.rules || {}) },
+      hooks: { ...(g.hooks || {}), ...(o.hooks || {}) },
+      opencodeRetrieval: { ...(g.opencodeRetrieval || {}), ...(o.opencodeRetrieval || {}) },
+    },
+    overrides: o,
+    hasOverrides: Boolean(rec && o && Object.keys(o).length),
+  };
+}
+
 function renderPills() {
   const ov = state.overview || {};
   const qOk = ov.health?.qdrant?.ok === true;
   const emb = ov.health?.embedder || {};
   const hk = ov.config?.hooks || {};
+  const rl = ov.config?.rules || {};
+  const rulesOn = rl.enabled !== false;
   const totalHooks = Math.max(1, Object.keys(hk).length);
   const activeHooks = Object.values(hk).filter(Boolean).length;
+  const ovCount = Object.keys(ov.sessionOverrides || {}).length;
+  const maxLinesLabel = rl.largeFileBlock === false ? 'Off' : ((rl.largeFileMaxLines || 400) + 'L');
   document.getElementById('pills').innerHTML =
     '<span class="pill"><span class="dot ' + (qOk ? 'ok' : 'bad') + '"></span>Qdrant: ' + esc(ov.config?.qdrantUrl || '') + (qOk ? ' (Connected)' : ' (Offline)') + '</span>' +
     '<span class="pill"><span class="dot ' + (emb.ok ? 'ok' : 'warn') + '"></span>Embedder: ' + esc(emb.activeProvider || emb.provider || 'auto') + ' (' + esc(emb.model || '') + ')</span>' +
-    '<span class="pill"><span class="dot ok"></span>Hooks Active: ' + activeHooks + ' / ' + totalHooks + '</span>' +
+    '<span class="pill"><span class="dot ' + (rulesOn ? 'ok' : 'bad') + '"></span>' + (rulesOn ? ('Hooks: ' + activeHooks + ' / ' + totalHooks + ' · Max Read: ' + maxLinesLabel) : 'Rules: Paused globally') + '</span>' +
+    (ovCount ? '<span class="pill"><span class="dot warn"></span>' + ovCount + ' session override' + (ovCount === 1 ? '' : 's') + '</span>' : '') +
     '<span class="pill"><span class="dot ok"></span>Platforms: ' + ((state.telemetry?.platforms || []).length) + '</span>';
 }
 
@@ -417,25 +444,66 @@ function renderPanel() {
     });
     const selEv = state.selectedEvent || filteredEvents[0] || null;
     const platform = state.selectedPlatform || '';
-    const choices = sessions.filter(s => s.platform === platform && s.netTokensSavedEst !== 0);
+    const hasKnown = Array.isArray(ov.knownSessions);
+    const platMap = new Map();
+    for (const p of (tel.platforms || [])) platMap.set(p.platform, p);
+    if (hasKnown) {
+      for (const s of ov.knownSessions) {
+        if (s.platform && s.platform !== 'unknown' && (s.hasOverrides || s.isActiveSession) && !platMap.has(s.platform)) {
+          platMap.set(s.platform, { platform: s.platform, netTokensSavedEst: 0 });
+        }
+      }
+    }
+    const platformList = [...platMap.values()];
+    const choices = hasKnown
+      ? ov.knownSessions.filter(s =>
+          (!platform || s.platform === platform) &&
+          s.sessionId !== 'mcp' &&
+          s.platform !== 'unknown' &&
+          (s.netTokensSavedEst !== 0 || s.hasOverrides || s.isActiveSession)
+        )
+      : sessions.filter(s => s.platform === platform && s.netTokensSavedEst !== 0);
+    const showPicker = choices.length > 0 && (Boolean(platform) || choices.some(s => s.hasOverrides || s.isActiveSession));
     const breakdown = (tel.savingsBreakdown || []).filter(item => item.tokens > 0);
-    const scope = platform ? platform + (state.selectedSession ? ' · selected session' : ' · platform total') : 'All platforms';
+    const scope = platform ? platform + (state.selectedSession ? ' · selected session' : ' · platform total') : (state.selectedSession ? 'selected session' : 'All platforms');
+    const selSessScope = state.selectedSession ? effectiveForScope(state.selectedSession) : null;
+    const selSessCfg = selSessScope?.cfg || {};
+    const selSessRl = selSessCfg.rules || {};
+    const selSessHk = selSessCfg.hooks || {};
+    const selOvCount = selSessScope?.hasOverrides
+      ? (Object.keys(selSessScope.overrides.rules || {}).length + Object.keys(selSessScope.overrides.hooks || {}).length + Object.keys(selSessScope.overrides.opencodeRetrieval || {}).length + (selSessScope.overrides.handoffNudgeSteps !== undefined ? 1 : 0))
+      : 0;
 
     el.innerHTML =
       '<div class="sess-bar">' +
       '<button class="sess-pill'+(!platform?' active':'')+'" onclick="selectPlatform()">All platforms</button>' +
-      (tel.platforms || []).map(p =>
+      platformList.map(p =>
         '<button class="sess-pill'+(platform===p.platform?' active':'')+'" onclick="selectPlatform('+esc(JSON.stringify(p.platform))+')">' +
         '<span class="pbadge '+esc(p.platform)+'">'+esc(p.platform)+'</span>' +
         (p.netTokensSavedEst ? '<span>'+fmtNum(p.netTokensSavedEst)+' net</span>' : '')+'</button>'
       ).join('') +
       '<button class="btn" style="margin-left:auto" onclick="resetTelemetry()">Reset Stats</button>' +
       '</div>' +
-      (choices.length ? '<label class="session-picker"><span>Session</span><select onchange="selectSession(this.value)">'+
-        '<option value="">Platform total</option>'+
+      (showPicker ? '<label class="session-picker"><span>Session</span><select onchange="selectSession(this.value)">'+
+        '<option value="">'+(platform ? 'Platform total' : 'All sessions')+'</option>'+
         choices.map(s => '<option value="'+esc(s.key)+'"'+(s.key===state.selectedSession?' selected':'')+'>'+
-          esc(new Date(s.lastEventAt).toLocaleString())+' · '+esc(s.sessionId.slice(0,12))+' · '+fmtNum(s.netTokensSavedEst)+' net</option>').join('')+
+          (hasKnown ? (esc(s.platform) + ' · ' + esc(String(s.sessionId).slice(0,18))) : esc(s.sessionId.slice(0,12))) +
+          (s.lastSeenAt ? ' · ' + esc(new Date(s.lastSeenAt).toLocaleString()) : (s.lastEventAt ? ' · ' + esc(new Date(s.lastEventAt).toLocaleString()) : '')) +
+          (s.netTokensSavedEst ? ' · '+fmtNum(s.netTokensSavedEst)+' net' : '') +
+          (s.hasOverrides ? ' [custom]' : '') + '</option>').join('')+
         '</select></label>' : '') +
+      (state.selectedSession ? '<div class="card"><div class="card-title"><span>Session Rules (Quick Overrides) · <span class="mono">'+esc(state.selectedSession)+'</span></span>' +
+        '<span class="badge '+(selSessScope.hasOverrides?'kind':'allow')+'">'+(selSessScope.hasOverrides?('Custom ('+selOvCount+')'):'Using Global Defaults')+'</span></div>' +
+        '<div class="row">' +
+        '<label class="chk"><input type="checkbox"'+(selSessRl.enabled!==false?' checked':'')+' onchange="updateQuickSessionRule('+esc(JSON.stringify(state.selectedSession))+',{rules:{enabled:this.checked}})" /> Rules Active</label>' +
+        '<label class="chk"><input type="checkbox"'+(selSessHk.rtkRewrite?' checked':'')+' onchange="updateQuickSessionRule('+esc(JSON.stringify(state.selectedSession))+',{hooks:{rtkRewrite:this.checked}})" /> RTK / Compression</label>' +
+        '<label class="chk"><input type="checkbox"'+(selSessRl.largeFileBlock!==false?' checked':'')+' onchange="updateQuickSessionRule('+esc(JSON.stringify(state.selectedSession))+',{rules:{largeFileBlock:this.checked}})" /> Large-File Block</label>' +
+        '<label class="chk"><input type="checkbox"'+(selSessRl.duplicateReadBlock!==false?' checked':'')+' onchange="updateQuickSessionRule('+esc(JSON.stringify(state.selectedSession))+',{rules:{duplicateReadBlock:this.checked}})" /> Duplicate-Read Block</label>' +
+        '<label class="chk"><input type="checkbox"'+(selSessHk.bashReadGuard?' checked':'')+' onchange="updateQuickSessionRule('+esc(JSON.stringify(state.selectedSession))+',{hooks:{bashReadGuard:this.checked}})" /> Bash Read Guard</label>' +
+        '<label class="row" style="gap:6px"><span class="muted">Max Lines</span><input id="qs-max-lines" type="number" min="1" max="100000" style="width:92px" value="'+esc(selSessRl.largeFileMaxLines||400)+'" /><button class="btn" onclick="applyQuickMaxLines('+esc(JSON.stringify(state.selectedSession))+')">Apply</button></label>' +
+        (selSessScope.hasOverrides ? '<button class="btn warn" onclick="resetSessionOverrides('+esc(JSON.stringify(state.selectedSession))+')">Reset to Global</button>' : '') +
+        '<button class="btn" style="margin-left:auto" onclick="state.configScope='+esc(JSON.stringify(state.selectedSession))+';switchTab(\\'config\\')">All Rules…</button>' +
+        '</div></div>' : '') +
 
       '<div class="savings-hero">' +
       renderSavings(sum, scope) +
@@ -492,50 +560,88 @@ function renderPanel() {
   }
 
   if (state.tab === 'config') {
-    const c = ov.config || {};
+    const scopeKey = state.configScope || '';
+    const isSessionScope = Boolean(scopeKey);
+    const { cfg: c, overrides: sessOv, hasOverrides } = effectiveForScope(scopeKey);
     const hk = c.hooks || {};
+    const rl = c.rules || {};
     const oc = c.opencodeRetrieval || {};
+    const known = ov.knownSessions || [];
+    const scopeTag = (group, key) => {
+      if (!isSessionScope) return '';
+      const has = group ? (sessOv[group] && key in sessOv[group]) : (key in sessOv);
+      return has ? ' <span class="badge kind">session</span>' : '';
+    };
+    const scopeOptions = ['<option value=""' + (!isSessionScope ? ' selected' : '') + '>Global (Whole Plugin Defaults)</option>']
+      .concat(known.map(s =>
+        '<option value="' + esc(s.key) + '"' + (scopeKey === s.key ? ' selected' : '') + '>' +
+        esc(s.platform) + ' · ' + esc(String(s.sessionId).slice(0, 24)) +
+        (s.hasOverrides ? ' (overridden)' : '') + '</option>'
+      ));
+    if (isSessionScope && !known.some(s => s.key === scopeKey)) {
+      scopeOptions.push('<option value="' + esc(scopeKey) + '" selected>' + esc(scopeKey) + (hasOverrides ? ' (overridden)' : '') + '</option>');
+    }
+
     el.innerHTML =
-      '<div class="card"><div class="card-title"><span>Qdrant Connection</span><span class="mono muted">' + esc(ov.configPath || '') + '</span></div>' +
-      '<div class="grid">' +
-      '<label class="fld">Qdrant URL<input id="c-qurl" class="mono" value="' + esc(c.qdrantUrl) + '" /></label>' +
-      '<label class="fld">Qdrant API Key (optional)<input id="c-qkey" class="mono" type="password" value="' + esc(c.qdrantApiKey) + '" /></label>' +
-      '<label class="fld">Code Collection<input id="c-ccol" class="mono" value="' + esc(c.codeCollection) + '" /></label>' +
-      '<label class="fld">Memory Collection<input id="c-mcol" class="mono" value="' + esc(c.memoryCollection) + '" /></label>' +
-      '<label class="fld">Config UI Port<input id="c-port" type="number" min="1024" max="65535" value="' + esc(c.configUiPort ?? 8769) + '" /></label>' +
-      '</div><div class="row" style="margin-top:12px">' +
-      '<button class="btn" onclick="testQdrant()">Test Qdrant Connection</button>' +
-      '<span id="test-q-out" class="muted mono"></span>' +
-      '</div></div>' +
-      '<div class="card"><div class="card-title"><span>Embedding Backend</span></div>' +
-      '<div class="grid">' +
-      '<label class="fld">Provider<select id="c-eprov">' +
-      ['auto','ollama','openai','builtin'].map(p => '<option value="'+p+'"'+(c.embedProvider===p?' selected':'')+'>'+p+'</option>').join('') +
-      '</select></label>' +
-      '<label class="fld">Vector Dim<input id="c-edim" type="number" value="' + esc(c.embedDim) + '" /></label>' +
-      '<label class="fld">Ollama URL<input id="c-ourl" class="mono" value="' + esc(c.ollamaUrl) + '" /></label>' +
-      '<label class="fld">Ollama Model<input id="c-omod" class="mono" value="' + esc(c.ollamaModel) + '" /></label>' +
-      '<label class="fld">OpenAI-Compat Base URL<input id="c-aurl" class="mono" value="' + esc(c.openaiBaseUrl) + '" placeholder="https://api.openai.com/v1" /></label>' +
-      '<label class="fld">OpenAI-Compat Model<input id="c-amod" class="mono" value="' + esc(c.openaiModel) + '" /></label>' +
-      '<label class="fld">OpenAI-Compat API Key<input id="c-akey" class="mono" type="password" value="' + esc(c.openaiApiKey) + '" /></label>' +
+      '<div class="card"><div class="card-title"><span>Configuration Scope</span><span class="mono muted">' + (isSessionScope ? esc(scopeKey) : esc(ov.configPath || '')) + '</span></div>' +
+      '<div class="row">' +
+      '<select id="cfg-scope" class="grow" onchange="selectConfigScope(this.value)">' + scopeOptions.join('') + '</select>' +
+      (isSessionScope && hasOverrides ? '<button class="btn warn" onclick="resetSessionOverrides(' + esc(JSON.stringify(scopeKey)) + ')">Reset Session to Global</button>' : '') +
+      '</div>' +
+      (isSessionScope ? '<p class="muted" style="margin:8px 0 0">Editing per-session overrides. Unchanged fields inherit from Global; saving values that match Global automatically clears their override.</p>' : '') +
+      '</div>' +
+      (!isSessionScope ? (
+        '<div class="card"><div class="card-title"><span>Qdrant Connection</span><span class="mono muted">' + esc(ov.configPath || '') + '</span></div>' +
+        '<div class="grid">' +
+        '<label class="fld">Qdrant URL<input id="c-qurl" class="mono" value="' + esc(c.qdrantUrl) + '" /></label>' +
+        '<label class="fld">Qdrant API Key (optional)<input id="c-qkey" class="mono" type="password" value="' + esc(c.qdrantApiKey) + '" /></label>' +
+        '<label class="fld">Code Collection<input id="c-ccol" class="mono" value="' + esc(c.codeCollection) + '" /></label>' +
+        '<label class="fld">Memory Collection<input id="c-mcol" class="mono" value="' + esc(c.memoryCollection) + '" /></label>' +
+        '<label class="fld">Config UI Port<input id="c-port" type="number" min="1024" max="65535" value="' + esc(c.configUiPort ?? 8769) + '" /></label>' +
+        '</div><div class="row" style="margin-top:12px">' +
+        '<button class="btn" onclick="testQdrant()">Test Qdrant Connection</button>' +
+        '<span id="test-q-out" class="muted mono"></span>' +
+        '</div></div>' +
+        '<div class="card"><div class="card-title"><span>Embedding Backend</span></div>' +
+        '<div class="grid">' +
+        '<label class="fld">Provider<select id="c-eprov">' +
+        ['auto','ollama','openai','builtin'].map(p => '<option value="'+p+'"'+(c.embedProvider===p?' selected':'')+'>'+p+'</option>').join('') +
+        '</select></label>' +
+        '<label class="fld">Vector Dim<input id="c-edim" type="number" value="' + esc(c.embedDim) + '" /></label>' +
+        '<label class="fld">Ollama URL<input id="c-ourl" class="mono" value="' + esc(c.ollamaUrl) + '" /></label>' +
+        '<label class="fld">Ollama Model<input id="c-omod" class="mono" value="' + esc(c.ollamaModel) + '" /></label>' +
+        '<label class="fld">OpenAI-Compat Base URL<input id="c-aurl" class="mono" value="' + esc(c.openaiBaseUrl) + '" placeholder="https://api.openai.com/v1" /></label>' +
+        '<label class="fld">OpenAI-Compat Model<input id="c-amod" class="mono" value="' + esc(c.openaiModel) + '" /></label>' +
+        '<label class="fld">OpenAI-Compat API Key<input id="c-akey" class="mono" type="password" value="' + esc(c.openaiApiKey) + '" /></label>' +
+        '</div></div>'
+      ) : '') +
+      '<div class="card"><div class="card-title"><span>Rules &amp; Guard Thresholds</span></div>' +
+      '<div class="row" style="margin-bottom:12px">' +
+      chkBox('r-enabled', 'Enable All Rules & Hooks', rl.enabled !== false, scopeTag('rules', 'enabled')) +
+      chkBox('r-lfb', 'Large-File Block', rl.largeFileBlock !== false, scopeTag('rules', 'largeFileBlock')) +
+      chkBox('r-drb', 'Duplicate-Read Block', rl.duplicateReadBlock !== false, scopeTag('rules', 'duplicateReadBlock')) +
+      '</div><div class="grid">' +
+      '<label class="fld"><span>Large-File Max Lines' + scopeTag('rules', 'largeFileMaxLines') + '</span><input id="r-lfml" type="number" min="1" max="100000" value="' + esc(rl.largeFileMaxLines ?? 400) + '" /></label>' +
+      '<label class="fld"><span>Duplicate Window (steps)' + scopeTag('rules', 'duplicateWindowSteps') + '</span><input id="r-dws" type="number" min="1" max="1000" value="' + esc(rl.duplicateWindowSteps ?? 48) + '" /></label>' +
+      '<label class="fld"><span>Handoff Nudge Interval (steps)' + scopeTag(null, 'handoffNudgeSteps') + '</span><input id="r-hns" type="number" min="10" max="5000" value="' + esc(c.handoffNudgeSteps ?? 120) + '" /></label>' +
       '</div></div>' +
       '<div class="card"><div class="card-title"><span>Lifecycle Hooks</span></div><div class="row">' +
-      chkBox('h-ss', 'Session Brief', hk.sessionBrief) +
-      chkBox('h-ch', 'Code Hints', hk.codeHints) +
-      chkBox('h-rg', 'Read Guard', hk.readGuard) +
-      chkBox('h-brg', 'Bash File-Read Guard', hk.bashReadGuard) +
-      chkBox('h-rtk', 'RTK / Embedded Output Compression', hk.rtkRewrite) +
-      chkBox('h-pe', 'Post-Edit Auto Index', hk.postEditIndex) +
-      chkBox('h-ho', 'Long-Session Handoff Nudge', hk.handoffNudge) +
+      chkBox('h-ss', 'Session Brief', hk.sessionBrief, scopeTag('hooks', 'sessionBrief')) +
+      chkBox('h-ch', 'Code Hints', hk.codeHints, scopeTag('hooks', 'codeHints')) +
+      chkBox('h-rg', 'Read Guard (Master)', hk.readGuard, scopeTag('hooks', 'readGuard')) +
+      chkBox('h-brg', 'Bash File-Read Guard', hk.bashReadGuard, scopeTag('hooks', 'bashReadGuard')) +
+      chkBox('h-rtk', 'RTK / Output Compression', hk.rtkRewrite, scopeTag('hooks', 'rtkRewrite')) +
+      chkBox('h-pe', 'Post-Edit Auto Index', hk.postEditIndex, scopeTag('hooks', 'postEditIndex')) +
+      chkBox('h-ho', 'Long-Session Handoff Nudge', hk.handoffNudge, scopeTag('hooks', 'handoffNudge')) +
       '</div></div><div class="card"><div class="card-title">OpenCode automatic retrieval</div><div class="row">' +
-      chkBox('oc-memory', 'Search memories on prompts (requires Session Brief)', oc.memories !== false) +
-      chkBox('oc-search', 'Suggest symbols on searches (requires Code Hints)', oc.searches !== false) +
+      chkBox('oc-memory', 'Search memories on prompts (requires Session Brief)', oc.memories !== false, scopeTag('opencodeRetrieval', 'memories')) +
+      chkBox('oc-search', 'Suggest symbols on searches (requires Code Hints)', oc.searches !== false, scopeTag('opencodeRetrieval', 'searches')) +
       '</div><p class="muted">The embedding provider receives prompt excerpts and recognized search terms for allowlisted projects.</p><div class="grid">' +
       [['briefChars','Brief characters',400], ['memoryChars','Memory characters',400],
        ['hintChars','Hint characters',320], ['timeoutMs','Timeout (ms)',1500]].map(([key,label,fallback]) =>
-        '<label class="fld">'+label+'<input id="oc-'+key+'" type="number" min="50" max="'+(key==='timeoutMs'?5000:2000)+'" value="'+esc(oc[key]??fallback)+'" /></label>').join('') +
+        '<label class="fld"><span>'+label+scopeTag('opencodeRetrieval', key)+'</span><input id="oc-'+key+'" type="number" min="50" max="'+(key==='timeoutMs'?5000:2000)+'" value="'+esc(oc[key]??fallback)+'" /></label>').join('') +
       '</div><div class="row" style="margin-top:14px;justify-content:flex-end">' +
-      '<button class="btn primary" onclick="saveConfig()">Save Configuration</button>' +
+      '<button class="btn primary" onclick="saveConfig()">' + (isSessionScope ? 'Save Session Overrides' : 'Save Configuration') + '</button>' +
       '</div></div>';
   } else if (state.tab === 'allowlist') {
     const pol = ov.policy || { allow_file: '', rules: [], raw: '' };
@@ -603,8 +709,38 @@ function renderPanel() {
   }
 }
 
-function chkBox(id, label, val) {
-  return '<label class="chk"><input type="checkbox" id="' + id + '"' + (val ? ' checked' : '') + ' /> ' + esc(label) + '</label>';
+function chkBox(id, label, val, extraHtml = '') {
+  return '<label class="chk"><input type="checkbox" id="' + id + '"' + (val ? ' checked' : '') + ' /> ' + esc(label) + (extraHtml || '') + '</label>';
+}
+
+function selectConfigScope(val) {
+  state.configScope = val || '';
+  renderPanel();
+}
+
+async function updateQuickSessionRule(sessionKey, patch) {
+  try {
+    await api('/session-overrides', { method: 'PUT', body: { sessionKey, overrides: patch } });
+    flash('Updated session rules.');
+    await refreshAll();
+  } catch (e) { flash(e.message, true); }
+}
+
+async function applyQuickMaxLines(sessionKey) {
+  const val = Math.trunc(Number(document.getElementById('qs-max-lines')?.value || 0));
+  if (!Number.isFinite(val) || val < 1 || val > 100000) {
+    flash('Max lines must be between 1 and 100000.', true);
+    return;
+  }
+  await updateQuickSessionRule(sessionKey, { rules: { largeFileBlock: true, largeFileMaxLines: val } });
+}
+
+async function resetSessionOverrides(sessionKey) {
+  try {
+    await api('/session-overrides/reset', { method: 'POST', body: { sessionKey } });
+    flash('Session reset to global defaults.');
+    await refreshAll();
+  } catch (e) { flash(e.message, true); }
 }
 
 function selectPlatform(platform = '') {
@@ -646,6 +782,59 @@ async function testQdrant() {
 
 async function saveConfig() {
   try {
+    const rules = {
+      enabled: document.getElementById('r-enabled').checked,
+      largeFileBlock: document.getElementById('r-lfb').checked,
+      largeFileMaxLines: Number(document.getElementById('r-lfml').value) || 400,
+      duplicateReadBlock: document.getElementById('r-drb').checked,
+      duplicateWindowSteps: Number(document.getElementById('r-dws').value) || 48,
+    };
+    const handoffNudgeSteps = Number(document.getElementById('r-hns').value) || 120;
+    const hooks = {
+      sessionBrief: document.getElementById('h-ss').checked,
+      codeHints: document.getElementById('h-ch').checked,
+      readGuard: document.getElementById('h-rg').checked,
+      bashReadGuard: document.getElementById('h-brg').checked,
+      rtkRewrite: document.getElementById('h-rtk').checked,
+      postEditIndex: document.getElementById('h-pe').checked,
+      handoffNudge: document.getElementById('h-ho').checked,
+    };
+    const opencodeRetrieval = {
+      memories: document.getElementById('oc-memory').checked,
+      searches: document.getElementById('oc-search').checked,
+      ...Object.fromEntries(['briefChars','memoryChars','hintChars','timeoutMs'].map(key =>
+        [key, Number(document.getElementById('oc-'+key).value)])),
+    };
+
+    if (state.configScope) {
+      const g = state.overview?.config || {};
+      const ovPatch = {};
+      if (handoffNudgeSteps !== (g.handoffNudgeSteps ?? 120)) ovPatch.handoffNudgeSteps = handoffNudgeSteps;
+      const rDiff = {};
+      for (const [k, v] of Object.entries(rules)) {
+        if (v !== (g.rules || {})[k]) rDiff[k] = v;
+      }
+      if (Object.keys(rDiff).length) ovPatch.rules = rDiff;
+      const hDiff = {};
+      for (const [k, v] of Object.entries(hooks)) {
+        if (v !== Boolean((g.hooks || {})[k])) hDiff[k] = v;
+      }
+      if (Object.keys(hDiff).length) ovPatch.hooks = hDiff;
+      const ocDiff = {};
+      for (const [k, v] of Object.entries(opencodeRetrieval)) {
+        if (v !== (g.opencodeRetrieval || {})[k]) ocDiff[k] = v;
+      }
+      if (Object.keys(ocDiff).length) ovPatch.opencodeRetrieval = ocDiff;
+
+      await api('/session-overrides', {
+        method: 'PUT',
+        body: { sessionKey: state.configScope, overrides: ovPatch, replace: true },
+      });
+      flash(Object.keys(ovPatch).length ? 'Session overrides saved.' : 'Session matches global defaults (overrides cleared).');
+      await refreshAll();
+      return;
+    }
+
     await api('/config', {
       method: 'PUT',
       body: {
@@ -661,21 +850,10 @@ async function saveConfig() {
         openaiBaseUrl: document.getElementById('c-aurl').value,
         openaiModel: document.getElementById('c-amod').value,
         openaiApiKey: document.getElementById('c-akey').value,
-        opencodeRetrieval: {
-          memories: document.getElementById('oc-memory').checked,
-          searches: document.getElementById('oc-search').checked,
-          ...Object.fromEntries(['briefChars','memoryChars','hintChars','timeoutMs'].map(key =>
-            [key, Number(document.getElementById('oc-'+key).value)])),
-        },
-        hooks: {
-          sessionBrief: document.getElementById('h-ss').checked,
-          codeHints: document.getElementById('h-ch').checked,
-          readGuard: document.getElementById('h-rg').checked,
-          bashReadGuard: document.getElementById('h-brg').checked,
-          rtkRewrite: document.getElementById('h-rtk').checked,
-          postEditIndex: document.getElementById('h-pe').checked,
-          handoffNudge: document.getElementById('h-ho').checked,
-        },
+        handoffNudgeSteps,
+        opencodeRetrieval,
+        rules,
+        hooks,
       },
     });
     flash('Configuration saved.');

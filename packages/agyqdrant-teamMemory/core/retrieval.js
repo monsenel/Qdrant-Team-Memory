@@ -1,8 +1,16 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
-import { isPathAllowed } from "./config.js";
+import { areRulesEnabled, isPathAllowed, shouldRunHook } from "./config.js";
 import { embedBatch } from "./embedder.js";
-import { buildCompactBrief, computeRepoId, resolveRepoRoot, searchCode, searchMemory, TRIVIAL_PROMPT_RE } from "./store.js";
+import {
+  buildCompactBrief,
+  computeRepoId,
+  isLowSignalPrompt,
+  normalizePromptForRetrieval,
+  resolveRepoRoot,
+  searchCode,
+  searchMemory,
+} from "./store.js";
 import { recordEvent } from "./telemetry.js";
 
 // Extract a plain identifier, never an entire shell command or an arbitrary regex.
@@ -48,13 +56,16 @@ const clean = (s) => String(s || "").replace(/[<>]/g, "").replace(/\s+/g, " ").t
 // The caller commits only the blocks it actually delivers. A failed command or
 // discarded prefetch must not suppress a later hint or inflate context costs.
 export async function retrieveContext(directory, prompt, state, cfg, meta, source = "prompt") {
+  if (!areRulesEnabled(cfg)) return [];
   const opt = cfg.opencodeRetrieval;
-  const query = String(prompt || "").trim().slice(0, 500);
+  const raw = String(prompt || "").trim();
   const promptMode = source === "prompt";
-  const brief = promptMode && cfg.hooks.sessionBrief && !state.briefSent;
-  const relevant = promptMode ? query.length >= 12 && !query.startsWith("/") && !TRIVIAL_PROMPT_RE.test(query) : !!query;
-  const code = relevant && cfg.hooks.codeHints && (promptMode || opt.searches);
-  const memory = relevant && promptMode && opt.memories && cfg.hooks.sessionBrief;
+  if (promptMode && raw.startsWith("/")) return [];
+  const query = (promptMode ? normalizePromptForRetrieval(raw) : raw).slice(0, 500);
+  const brief = promptMode && shouldRunHook(cfg, "sessionBrief") && !state.briefSent;
+  const relevant = promptMode ? !isLowSignalPrompt(raw) && !isLowSignalPrompt(query) : !!query;
+  const code = relevant && shouldRunHook(cfg, "codeHints") && (promptMode || opt.searches);
+  const memory = relevant && promptMode && opt.memories && shouldRunHook(cfg, "sessionBrief");
   if ((!brief && !code && !memory) || !isPathAllowed(directory).allowed) return [];
   const root = resolveRepoRoot(directory);
   if (!isPathAllowed(root).allowed) return [];
