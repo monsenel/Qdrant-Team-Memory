@@ -33,6 +33,42 @@ const COMPACT_BRIEF_CHARS = 400;
 const COMPACT_HINT_CHARS = 320;
 export const TRIVIAL_PROMPT_RE =
   /^(yes|no|ok|okay|go|do it|continue|proceed|thanks|thank you|lgtm|looks good|sure)[\s!?.]*$/i;
+const GENERIC_CONTINUATION_RE =
+  /^(please\s+)?(continue|resume|proceed|keep going|carry on|go ahead|next|next step|what'?s next|finish|finish up|wrap up|check status|status)(\s+(?:(?:the|this|my|our|with|on|to|current|previous|last|existing|remaining|same|next)\s+)*(goal|task|work|plan|session|step|handoff|item|items|todo|todos|job|run))?[\s!?.]*$/i;
+
+export function normalizePromptForRetrieval(promptText) {
+  let text = String(promptText || "")
+    .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, " ")
+    .trim();
+  if (/^<goal_round>(?:\s|$)/i.test(text)) {
+    const m = text.match(/^Objective:\s*(.+)$/m);
+    if (!m) return "";
+    let obj = m[1].trim();
+    if (obj.startsWith('"') && obj.endsWith('"')) {
+      try {
+        obj = JSON.parse(obj);
+      } catch {
+        obj = obj.slice(1, -1);
+      }
+    }
+    text = String(obj || "")
+      .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, " ")
+      .trim();
+  }
+  return text;
+}
+
+export function isLowSignalPrompt(promptText) {
+  const raw = String(promptText || "").trim();
+  if (!raw || raw.startsWith("/")) return true;
+  const norm = normalizePromptForRetrieval(raw);
+  return (
+    norm.length < 12 ||
+    norm.startsWith("/") ||
+    TRIVIAL_PROMPT_RE.test(norm) ||
+    GENERIC_CONTINUATION_RE.test(norm)
+  );
+}
 const bgIndexQueued = new Set();
 const IGNORE_DIRS = new Set([
   ".git",
@@ -810,14 +846,40 @@ export async function saveMemory(
 
   try {
     await ensureMemoryCollection(cfg);
+    const explicitlySuperseded = new Set();
     if (String(supersedesId || "").trim()) {
       const resolved = await resolveMemoryPointId(supersedesId, cfg, {
         must: [{ key: "repo_id", match: { value: repoId } }],
       });
       if (resolved.status === "found") {
         await setPayload(cfg, cfg.memoryCollection, { active: false }, resolved.matches);
+        for (const pid of resolved.matches) explicitlySuperseded.add(pid);
       }
     }
+
+    // Collect active same-branch handoffs before upsert so we only deactivate them after upsert succeeds.
+    const priorHandoffIds = [];
+    if (normalizedKind === "handoff") {
+      let offset = null;
+      const filter = {
+        must: [
+          { key: "repo_id", match: { value: repoId } },
+          { key: "kind", match: { value: "handoff" } },
+          { key: "active", match: { value: true } },
+        ],
+      };
+      while (true) {
+        const { points, nextOffset } = await scrollPoints(cfg, cfg.memoryCollection, filter, 200, offset);
+        for (const pt of points) {
+          if (String(pt.payload?.branch || "") === effectiveBranch) {
+            priorHandoffIds.push(String(pt.id));
+          }
+        }
+        if (nextOffset === null || nextOffset === undefined) break;
+        offset = nextOffset;
+      }
+    }
+
     const id = crypto.randomUUID();
     const createdAt = new Date().toISOString();
     const [vector] = await embedBatch([`[${normalizedKind}] ${trimmed}`], cfg);
@@ -830,6 +892,12 @@ export async function saveMemory(
       active: true,
     };
     await upsertPoints(cfg, cfg.memoryCollection, [{ id, vector, payload }]);
+
+    const toDeactivate = priorHandoffIds.filter((pid) => pid !== id && !explicitlySuperseded.has(pid));
+    if (toDeactivate.length) {
+      await setPayload(cfg, cfg.memoryCollection, { active: false }, toDeactivate);
+    }
+
     recordEvent({
       ...meta,
       repoId,
@@ -838,7 +906,11 @@ export async function saveMemory(
       detail: `[${normalizedKind}] ${trimmed.slice(0, 80)}`,
       ok: true,
     });
-    return { id, ...payload };
+    return {
+      id,
+      ...payload,
+      ...(toDeactivate.length ? { superseded_handoffs: toDeactivate.length } : {}),
+    };
   } catch (err) {
     recordEvent({
       ...meta,
@@ -1152,13 +1224,19 @@ export async function getRepoContext(repoPath, cfg = loadConfig(), meta = {}) {
     memoriesUnavailable = true;
   }
 
-  const compactMemories = (memories || []).map((m) => ({
-    id: String(m.id || "").slice(0, 12),
-    kind: m.kind,
-    branch: m.branch || "",
-    content: String(m.content || "").replace(/\s+/g, " ").trim().slice(0, 240),
-    updated_at: m.updated_at || "",
-  }));
+  const compactMemories = (memories || []).map((m) => {
+    const cleanContent = String(m.content || "").replace(/\s+/g, " ").trim();
+    const maxLen = m.kind === "handoff" ? 900 : 320;
+    const content = cleanContent.length > maxLen ? `${cleanContent.slice(0, maxLen - 3)}...` : cleanContent;
+    return {
+      id: String(m.id || "").slice(0, 12),
+      kind: m.kind,
+      branch: m.branch || "",
+      content,
+      created_at: m.created_at || "",
+      updated_at: m.updated_at || m.created_at || "",
+    };
+  });
 
   const commits = (gitMeta.recent_commits || [])
     .slice(0, 5)
@@ -1207,19 +1285,54 @@ export async function getRepoContext(repoPath, cfg = loadConfig(), meta = {}) {
 
 export function formatSessionBrief(repoId, meta, memories, repoMap, indexingQueued = false, maxChars = MAX_BRIEF_CHARS) {
   const budget = Math.max(200, Number(maxChars || MAX_BRIEF_CHARS));
+  const compact = budget <= 500;
   const lines = [`[team-memory] repo=${repoId}`];
   if (meta?.is_git) {
     lines.push(`Branch: ${meta.branch || ""}`);
     if (Array.isArray(meta.recent_commits) && meta.recent_commits.length) {
-      lines.push(`Recent commits: ${meta.recent_commits.slice(0, 4).join(" | ")}`);
+      if (compact) {
+        const maxCommitsLine = Math.min(115, Math.floor(budget * 0.3));
+        const clipped = meta.recent_commits
+          .slice(0, 2)
+          .map((c) => {
+            const s = String(c).replace(/\s+/g, " ").trim();
+            return s.length > 44 ? `${s.slice(0, 41)}...` : s;
+          });
+        let commitLine = `Recent commits: ${clipped.join(" | ")}`;
+        if (commitLine.length > maxCommitsLine && clipped.length > 1) {
+          commitLine = `Recent commits: ${clipped[0]}`;
+        }
+        if (commitLine.length > maxCommitsLine) {
+          commitLine = `${commitLine.slice(0, Math.max(20, maxCommitsLine - 3))}...`;
+        }
+        lines.push(commitLine);
+      } else {
+        lines.push(`Recent commits: ${meta.recent_commits.slice(0, 4).join(" | ")}`);
+      }
     }
   }
   if (Array.isArray(memories) && memories.length) {
     lines.push("Active memories:");
-    const snippetBudget = budget <= 500 ? 110 : 220;
-    for (const mem of memories.slice(0, budget <= 500 ? 3 : 5)) {
-      const snippet = String(mem.content || "").replace(/\s+/g, " ").slice(0, snippetBudget);
-      lines.push(`- [${mem.kind}] (${String(mem.id).slice(0, 8)}) ${snippet}`);
+    if (compact) {
+      let used = lines.join("\n").length;
+      const capCount = Math.min(2, memories.length);
+      for (let i = 0; i < capCount; i++) {
+        const mem = memories[i];
+        const prefix = `- [${mem.kind}] (${String(mem.id).slice(0, 8)}) `;
+        const remaining = budget - used - 1 - prefix.length;
+        if (remaining < (i === 0 ? 24 : 48)) break;
+        const clean = String(mem.content || "").replace(/\s+/g, " ").trim();
+        const cap = Math.min(i === 0 ? 180 : 100, remaining);
+        const snippet =
+          clean.length > cap ? (cap > 10 ? `${clean.slice(0, cap - 3)}...` : clean.slice(0, cap)) : clean;
+        lines.push(prefix + snippet);
+        used += 1 + prefix.length + snippet.length;
+      }
+    } else {
+      for (const mem of memories.slice(0, 5)) {
+        const snippet = String(mem.content || "").replace(/\s+/g, " ").slice(0, 220);
+        lines.push(`- [${mem.kind}] (${String(mem.id).slice(0, 8)}) ${snippet}`);
+      }
     }
   } else {
     lines.push("Active memories: none recorded yet.");
@@ -1280,8 +1393,8 @@ export async function buildCompactBrief(repoPath, cfg = loadConfig(), meta = {})
 
 export async function buildDeduplicatedHints(repoPath, promptText, recentPointers = [], cfg = loadConfig(), meta = {}) {
   const t0 = Date.now();
-  const prompt = String(promptText || "").trim();
-  if (prompt.length < 12 || prompt.startsWith("/") || TRIVIAL_PROMPT_RE.test(prompt)) {
+  const normalized = normalizePromptForRetrieval(promptText);
+  if (isLowSignalPrompt(promptText) || isLowSignalPrompt(normalized)) {
     return { text: "", emittedKeys: [], tokensSavedEst: 0 };
   }
   const repoRoot = resolveRepoRoot(repoPath);
@@ -1290,7 +1403,7 @@ export async function buildDeduplicatedHints(repoPath, promptText, recentPointer
     return { text: "", emittedKeys: [], tokensSavedEst: 0 };
   }
 
-  const res = await searchCode(repoRoot, prompt.slice(0, 500), 4, cfg, { ...meta, skipEvent: true });
+  const res = await searchCode(repoRoot, normalized.slice(0, 500), 4, cfg, { ...meta, skipEvent: true });
   if (res.unavailable || !Array.isArray(res.results) || !res.results.length) {
     return { text: "", emittedKeys: [], tokensSavedEst: 0 };
   }
