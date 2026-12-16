@@ -78,10 +78,13 @@ The **Live Session** tab auto-refreshes every **5 seconds** and tracks telemetry
 | `team_memory_index_repo` | Incremental SHA-1 diff indexing into Qdrant (respects `allow.txt`) |
 | `team_memory_search_memory` | Semantic search over persistent `decision`, `gotcha`, `rejected_approach`, `handoff`, and `architecture` notes |
 | `team_memory_save_memory` | Stores a durable 1–3 sentence memory in Qdrant (optionally superseding an older ID) |
+| `team_memory_configure` | Inspects or updates Qdrant/embedding settings, hook toggles, and rule/RTK thresholds globally or per-session |
 
-### Hooks (Toggleable in `Configuration`)
+### Hooks & Rules (Configurable globally or per-session in `Configuration` / `Live Session` or via `team_memory_configure`)
+- **Master Switch (`rules.enabled`):** Pause or re-enable all plugin rules and hooks globally or for a specific session.
 - **Prompt Instructions (`sessionBrief`):** Injects concise tool usage reminders into the system prompt.
-- **Read Guard (`readGuard`):** Blocks duplicate unchanged `read` calls within 12 steps and blocks first unbounded `>400`-line reads while returning a compact symbol outline inline (retrying once is allowed).
+- **Read Guard (`readGuard`, `bashReadGuard`, `rules.*`):** Blocks duplicate unchanged `read` / `bash` dump calls (default 48-step window) and first unbounded large reads (default 400 lines) while returning a compact symbol outline inline (both independently toggleable/configurable).
+- **RTK / Output Compression (`rtkRewrite`):** Compresses noisy `bash` / `job_output` text in-process.
 - **Post-Edit Auto Index (`postEditIndex`):** Automatically re-indexes modified allowlisted files after `edit`/`write` calls.
 
 ---

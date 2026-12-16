@@ -10,6 +10,6 @@
    - `index_repo` — `{"repo_path": "..."}`
    - `search_memory` — `{"repo_path": "...", "query": "...", "kind": "", "top_k": 5}`
    - `save_memory` — `{"repo_path": "...", "content": "...", "kind": "decision|rejected_approach|gotcha|handoff|architecture", "supersedes_id": ""}`
-   - `configure_team_memory` — inspect/update Qdrant address or get Config Web UI URL (`http://127.0.0.1:8769`).
+   - `configure_team_memory` — inspect/update Qdrant settings, toggle or adjust rules/RTK/line thresholds globally or per-session (`scope: "global"|"session"`, `rules_enabled`, `rtk_enabled`, `large_file_max_lines`, `large_file_block`, `reset_session`), or get Config Web UI URL (`http://127.0.0.1:8769`).
 3. **Avoid duplicate & oversized reads:** Use `get_symbol` or `offset`/`limit` on large files (>400 lines).
 4. **Crisp memories:** Keep `save_memory` entries to 1–3 factual sentences; save a `handoff` before ending long multi-phase sessions.

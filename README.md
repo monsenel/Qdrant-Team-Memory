@@ -4,7 +4,7 @@ Give your coding assistant a searchable index of your project and a record of de
 
 Use it to find a function by purpose, read a single symbol, or pick up a task in another assistant. The plugins also reduce repetitive file reads and verbose shell output. A local dashboard shows what each session saved and what the plugin added to context.
 
-[Download a release](https://github.com/pouyaSamie/Qdrant-Team-Memory/releases/latest) · [Archive installation](dist/README.md) · [Read the dashboard](#read-the-dashboard) · [Data handling](#data-handling)
+[Download a release](https://github.com/pouyaSamie/Qdrant-Team-Memory/releases/latest) · [Archive installation](dist/README.md) · [Configure rules & RTK](#configure-rules-and-rtk) · [Read the dashboard](#read-the-dashboard) · [Data handling](#data-handling)
 
 ## Quick start
 
@@ -65,6 +65,30 @@ In a project that handles user sign-in, for example, try these prompts.
 
 Open a new chat in the same repository and ask the assistant to use `search_memory` to recall the latest handoff. You can review or delete that example in **Memories**.
 
+## Configure rules and RTK
+
+All five plugins share a two-level rule system: **Global (whole plugin)** defaults and optional **Per-Session** partial overrides. Unset fields in a session inherit from Global, can be reset to Global with one click, and inactive session overrides are auto-pruned after 7 days.
+
+| Rule / Toggle | Default | What it controls |
+| --- | --- | --- |
+| **Enable all rules** (`rules.enabled` / `rules_enabled`) | `true` | Master switch to pause or re-enable all plugin rules and hooks |
+| **Large-file block** (`rules.largeFileBlock`, `rules.largeFileMaxLines`) | `true`, `400` | Blocks first unbounded file/bash read above N lines (e.g. set to `4000`, or disable independently) |
+| **Duplicate-read block** (`rules.duplicateReadBlock`, `rules.duplicateWindowSteps`) | `true`, `48` | Blocks repeated unchanged full reads within N steps (or disable independently) |
+| **RTK / Output compression** (`hooks.rtkRewrite` / `rtk_enabled`) | `true` | Toggles both external `rtk` rewriting and embedded output compression together |
+| **Lifecycle hooks & handoff steps** (`hooks.*`, `handoffNudgeSteps`) | `true`, `120` | Toggles `sessionBrief`, `codeHints`, `readGuard`, `bashReadGuard`, `postEditIndex`, `handoffNudge`, and nudge interval |
+
+You can change or disable rules in two ways:
+
+1. **Web Config UI** (`http://127.0.0.1:8769`, or **Team Memory** in DeepSeek Harness):
+   - Use the **Configuration Scope** selector at the top of **Configuration** to edit **Global** defaults or any active/tracked **Session**, with **Reset Session to Global**.
+   - Use the **Session Rules (Quick Overrides)** bar in **Live Session** when a session is selected for instant toggles and inline **Max Lines** updates.
+2. **In-chat via the assistant** (`configure_team_memory`, or `team_memory_configure` in DSH):
+   - *"Change the large-file block limit to 4000 lines for this session"* (`scope: "session"`, `large_file_max_lines: 4000`)
+   - *"Disable the large-file block rule globally"* (`scope: "global"`, `large_file_block: false`)
+   - *"Disable RTK for this session"* (`scope: "session"`, `rtk_enabled: false`)
+   - *"Disable all plugin rules for this session"* (`scope: "session"`, `rules_enabled: false`)
+   - *"Reset this session's rules back to global defaults"* (`scope: "session"`, `reset_session: true`)
+
 ## Read the dashboard
 
 ![Live Session dashboard showing 10,000 net tokens saved, 20% estimated input savings and 74.2% intercepted output reduction with sample sessions](assets/live-dashboard.png)
@@ -85,14 +109,14 @@ Choose **All platforms** for the combined report or select a platform for its to
 
 - **No results** — Check Qdrant connectivity, the allowlist and the repository index. Use the same embedding provider, model and vector dimension across clients sharing a collection.
 - **OpenCode shows no memory activity** — Run `opencode mcp list`, check that `qdrant-teammemory` is connected, then ask for an explicit `search_code` or `search_memory` call in the selected session.
-- **Need the full output** — Request a bounded file slice or a symbol. Prefix a shell command with `RTK_BYPASS=1` to bypass embedded compression.
+- **Need the full output** — Request a bounded file slice or a symbol, raise or disable the large-file line limit (`large_file_max_lines` / `large_file_block`), or disable RTK (`rtk_enabled: false`) globally or for the current session. Prefixing a shell command with `RTK_BYPASS=1` also bypasses compression for a single command.
 - **Old dashboard after upgrading** — Update each installed plugin using its guide and restart the assistant. The standalone dashboard can outlive the assistant. Restart it using the updated plugin's script. For a default OpenCode installation, run `node ~/.config/opencode/qdrant-team-memory/bin/config-ui.mjs restart`.
 
 ## Data handling
 
 Qdrant receives code vectors, snippets and saved memory content. The selected embedding provider receives the text it embeds. Only allow projects you intend to share with those services.
 
-Settings and allowlist rules live in `~/.config/qdrant-team-memory/`. Local telemetry in `~/.cache/qdrant-team-memory/telemetry.jsonl` can include file paths, queries and memory excerpts. Review logs before sharing them. Telemetry periodically trims the log to 1,500 events once it exceeds 2,000.
+Settings and allowlist rules live in `~/.config/qdrant-team-memory/`. Local telemetry in `~/.cache/qdrant-team-memory/telemetry.jsonl` can include file paths, queries and memory excerpts. Per-session rule overrides (`session-overrides.json`) and recent session pointers (`active-sessions.json`) are also stored in `~/.cache/qdrant-team-memory/` and expire automatically after 7 days of inactivity. Review logs before sharing them. Telemetry periodically trims the log to 1,500 events once it exceeds 2,000.
 
 When usage events are missing, the dashboard reads local counters from matching Codex rollout logs, Antigravity transcripts or the OpenCode database. It subtracts Codex cache reads from cumulative input and sums Antigravity uncached input once per step. It retains only usage numbers from the logs. Host counters can cover a longer period than retained plugin events. Set `QDRANT_TM_DISABLE_HOST_DB=1` in the dashboard process environment to disable all three lookups.
 

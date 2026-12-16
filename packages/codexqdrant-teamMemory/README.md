@@ -82,8 +82,10 @@ Switch to **`Live Session`** (`5s` auto-refresh) to monitor your Codex threads i
 |---|---|
 | `SessionStart` | Injects up to two active memories within 400 characters and starts the detached repo indexer. Use `get_repo_context` for the full repo map. |
 | `UserPromptSubmit` | Adds up to two AST symbol locations within 320 characters, skips locations emitted in the last five turns, and provides a 25-turn handoff reminder. |
-| `PreToolUse` | Read guard on `Read`/`read_file` (blocks duplicate/oversized reads with symbol outline) + optional `rtk` compression on `Bash`/`shell` |
+| `PreToolUse` | Configurable read guard on `Read`/`read_file` & `Bash`/`shell` (default 400 lines / 48-call dup window) + optional `rtk`/embedded compression on `Bash`/`shell` |
 | `PostToolUse` | Parses `apply_patch` / `Write` / `Edit` paths and updates Qdrant incrementally in the background |
+
+*(All hooks, line/window thresholds, and RTK compression can be toggled or overridden globally or per-session via the dashboard or `configure_team_memory`.)*
 
 ---
 
