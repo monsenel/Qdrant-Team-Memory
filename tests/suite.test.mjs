@@ -1246,7 +1246,62 @@ describe("Hooks, Telemetry, MCP & DSH Plugin", () => {
     });
     assert.equal(typeof hooks["execute.before"], "function");
     assert.equal(typeof hooks["execute.after"], "function");
-    assert.equal(typeof sessionHooks["prompt"], "function");
+    assert.equal(typeof sessionHooks["context"], "function");
+    assert.equal(typeof sessionHooks["compaction"], "function");
+
+    // Verify OpenCode 2.x session.hook("context") injects reminders deterministically and resets on compaction
+    const ctxSid = "oc-ctx-s1";
+    const slashEvt = {
+      sessionID: ctxSid,
+      messages: [{ role: "user", id: "m-slash", content: [{ type: "text", text: "/help" }] }],
+    };
+    await sessionHooks["context"](slashEvt);
+    assert.equal(slashEvt.messages[0].content.length, 1);
+
+    const turn1Msg = () => ({
+      role: "user",
+      id: "m-1",
+      content: [{ type: "text", text: "Please review big.js functions" }],
+    });
+    const ctxEvt1 = { sessionID: ctxSid, messages: [turn1Msg()] };
+    await sessionHooks["context"](ctxEvt1);
+    const firstInjected = ctxEvt1.messages[0].content.slice(1).map((p) => p.text);
+    assert.ok(firstInjected.some((t) => t.includes("[team-memory] repo=")));
+
+    // Reconstructed history on subsequent LLM step replays cached reminders without re-triggering session_start
+    const beforeReplayEvents = readTelemetry({ sessionId: ctxSid }).summary.totalEvents;
+    const ctxEvtReplay = {
+      sessionID: ctxSid,
+      messages: [turn1Msg(), { role: "assistant", content: "Checking..." }],
+    };
+    await sessionHooks["context"](ctxEvtReplay);
+    assert.deepEqual(
+      ctxEvtReplay.messages[0].content.slice(1).map((p) => p.text),
+      firstInjected
+    );
+    assert.equal(readTelemetry({ sessionId: ctxSid }).summary.totalEvents, beforeReplayEvents);
+
+    // String content and parts-array message formats are also supported
+    const ctxEvtStr = {
+      sessionID: "oc-ctx-str",
+      messages: [{ role: "user", id: "m-str", content: "Inspect big.js symbols" }],
+    };
+    await sessionHooks["context"](ctxEvtStr);
+    assert.match(ctxEvtStr.messages[0].content, /\[team-memory\] repo=/);
+
+    const ctxEvtParts = {
+      sessionID: "oc-ctx-parts",
+      messages: [{ info: { role: "user", id: "m-parts" }, parts: [{ type: "text", text: "Inspect big.js parts" }] }],
+    };
+    await sessionHooks["context"](ctxEvtParts);
+    assert.ok(ctxEvtParts.messages[0].parts.some((p) => p.synthetic && p.text.includes("[team-memory] repo=")));
+
+    // Compaction clears cached promptReminders and retrieval state so brief re-injects
+    sessionHooks["compaction"]({ sessionID: ctxSid });
+    const ctxEvtPostCompact = { sessionID: ctxSid, messages: [turn1Msg()] };
+    await sessionHooks["context"](ctxEvtPostCompact);
+    assert.ok(ctxEvtPostCompact.messages[0].content.some((p) => p.text.includes("[team-memory] repo=")));
+    assert.ok(readTelemetry({ sessionId: ctxSid }).summary.totalEvents > beforeReplayEvents);
 
     hooks["execute.before"]({ tool: "read", input: { filePath: unallowedBig }, sessionID: "oc-s1" });
 
@@ -1399,14 +1454,19 @@ describe("Hooks, Telemetry, MCP & DSH Plugin", () => {
     await hooks["execute.after"](v2ErrEvent);
     assert.equal(v2ErrEvent.result.output.output, verboseTestOut);
 
-    // Verify OpenCode 2.5.1 setup() session.hook("prompt") brief injection & idempotency
-    const promptEvent = { sessionID: "oc-v2-prompt", prompt: { text: "Please review big.js" } };
-    await sessionHooks["prompt"](promptEvent);
-    assert.ok(promptEvent.prompt.text.includes("<system-reminder>"));
-    assert.ok(promptEvent.prompt.text.includes("[team-memory] repo="));
-    const afterFirstPrompt = promptEvent.prompt.text;
-    await sessionHooks["prompt"](promptEvent);
-    assert.equal(promptEvent.prompt.text, afterFirstPrompt);
+    // Verify OpenCode 2.x setup() session.hook("context") idempotency when messages already contain reminders
+    const ctxIdemEvent = {
+      sessionID: "oc-v2-context-idem",
+      messages: [{ role: "user", id: "m-idem", content: [{ type: "text", text: "Please review big.js" }] }],
+    };
+    await sessionHooks["context"](ctxIdemEvent);
+    const firstIdemTexts = ctxIdemEvent.messages[0].content.map((p) => p.text);
+    assert.ok(firstIdemTexts.some((t) => t.includes("<system-reminder>") && t.includes("[team-memory] repo=")));
+    await sessionHooks["context"](ctxIdemEvent);
+    assert.deepEqual(
+      ctxIdemEvent.messages[0].content.map((p) => p.text),
+      firstIdemTexts
+    );
 
     // Verify OpenCode install.sh & uninstall.sh use flat mcp["qdrant-teammemory"] schema & migrate legacy mcp.servers
     const fakeOc = path.join(TMP, "fake-opencode-cfg");
