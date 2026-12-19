@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- **OpenCode 2.x cache-safe context hook & compaction reset (`packages/opencodeqdrant-teamMemory/plugin/opencodeqdrant-teamMemory.js`):**
+  - Switched OpenCode 2.x `setup()` reminder injection from `session.hook("prompt")` to `session.hook("context")`, injecting `<system-reminder>` blocks onto user messages in `event.messages` across `content` array, `parts` array, and plain string `content` formats.
+  - Added a bounded per-session `promptReminders` cache (max 120 entries, keyed by message ID or turn index + SHA-1) so reconstructed conversation histories deterministically replay identical reminders without re-querying Qdrant or invalidating prompt caches.
+  - Added optional `session.hook("compaction")` reset handling in `setup()`, cleared `promptReminders` on `session.compacted` in `server()` and on workspace directory switches, and guarded against caching empty results if compaction occurs mid-retrieval.
+  - Expanded `tests/suite.test.mjs` with coverage for OpenCode 2.x `context` and `compaction` hooks (47/47 passing).
+
 ## v0.2.1
 
 - Added shared `retrieval.js` and `host-usage.js` core modules, telemetry and config dashboard updates, and an OpenCode retrieval benchmark (`scripts/benchmark-opencode-retrieval.mjs`).
