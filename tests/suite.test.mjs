@@ -22,7 +22,7 @@ process.env.QDRANT_TEAM_MEMORY_CACHE_DIR = CACHE_DIR;
 
 const { builtinEmbed } = await import(path.join(AGY_ROOT, "core", "embedder.js"));
 const { chunkFile } = await import(path.join(AGY_ROOT, "core", "chunker.js"));
-const { addPolicyRule, clearSessionOverride, isPathAllowed, loadConfig, saveConfig, saveSessionOverride } = await import(
+const { addPolicyRule, clearSessionOverride, isPathAllowed, loadConfig, loadPlatformConfig, resetHarnessConfig, saveConfig, saveSessionOverride } = await import(
   path.join(AGY_ROOT, "core", "config.js")
 );
 const {
@@ -1674,6 +1674,19 @@ describe("Hooks, Telemetry, MCP & DSH Plugin", () => {
       );
       assert.equal(dshPostA.content, undefined);
 
+      // DSH tool blocks cross-harness session overrides and keeps other harnesses isolated on global scope
+      const crossRes = await dshConfigTool.execute(
+        { scope: "session", session_id: "antigravity:other-chat", rules_enabled: false },
+        { sessionId: "dsh-rule-a" }
+      );
+      assert.match(crossRes.error, /Cross-harness/);
+      const dshGlob = await dshConfigTool.execute(
+        { scope: "global", large_file_max_lines: 900 },
+        { sessionId: "dsh-rule-a" }
+      );
+      assert.equal(dshGlob.effectiveConfig.rules.largeFileMaxLines, 900);
+      assert.equal(loadPlatformConfig("antigravity").rules.largeFileMaxLines, 400);
+
       // 3. ZCode pre_tool_use respects per-session largeFileMaxLines
       saveSessionOverride({ platform: "zcode", sessionId: "z-rule-a" }, { rules: { largeFileMaxLines: 4000 } });
       const zA = spawnSync(process.execPath, [path.join(ZCODE_ROOT, "scripts", "pre_tool_use.mjs")], {
@@ -1695,6 +1708,7 @@ describe("Hooks, Telemetry, MCP & DSH Plugin", () => {
       clearSessionOverride({ platform: "opencode", sessionId: "oc-rule-a" });
       clearSessionOverride({ platform: "dsh", sessionId: "dsh-rule-a" });
       clearSessionOverride({ platform: "zcode", sessionId: "z-rule-a" });
+      resetHarnessConfig("dsh");
       saveConfig(prevCfg);
     }
   });

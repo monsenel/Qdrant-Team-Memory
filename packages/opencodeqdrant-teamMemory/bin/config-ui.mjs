@@ -6,4 +6,5 @@ import { runConfigUiCli } from "../core/http-api.js";
 void runConfigUiCli({
   uiTitle: "Qdrant Team Memory",
   scriptPath: fileURLToPath(import.meta.url),
+  defaultPlatform: "opencode",
 });

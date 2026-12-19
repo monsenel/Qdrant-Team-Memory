@@ -5,6 +5,7 @@ import path from "node:path";
 export const IGNORE_MARKER = ".team-memory-ignore";
 export const SESSION_OVERRIDE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 export const ACTIVE_SESSION_TOUCH_MS = 30 * 1000;
+export const HARNESS_PLATFORMS = ["antigravity", "codex", "opencode", "zcode", "dsh"];
 
 export const DEFAULT_CONFIG = {
   qdrantUrl: "http://127.0.0.1:6333",
@@ -37,6 +38,7 @@ export const DEFAULT_CONFIG = {
     postEditIndex: true,
     handoffNudge: true,
   },
+  platforms: {},
 };
 
 export function getConfigDir() {
@@ -159,6 +161,14 @@ export function normalizeConfig(raw = {}) {
   const provider = String(raw.embedProvider || DEFAULT_CONFIG.embedProvider).toLowerCase();
   const validProviders = new Set(["auto", "ollama", "openai", "builtin"]);
 
+  const rawPlatforms = raw.platforms && typeof raw.platforms === "object" ? raw.platforms : {};
+  const platforms = {};
+  for (const p of HARNESS_PLATFORMS) {
+    if (!rawPlatforms[p] || typeof rawPlatforms[p] !== "object") continue;
+    const clean = mergeOverrides({}, sanitizeOverridePatch(rawPlatforms[p]), true);
+    if (Object.keys(clean).length) platforms[p] = clean;
+  }
+
   return {
     qdrantUrl: cleanUrl(raw.qdrantUrl, DEFAULT_CONFIG.qdrantUrl),
     qdrantApiKey: typeof raw.qdrantApiKey === "string" ? raw.qdrantApiKey.trim() : "",
@@ -194,6 +204,7 @@ export function normalizeConfig(raw = {}) {
     opencodeRetrieval,
     rules,
     hooks,
+    platforms,
   };
 }
 
@@ -245,6 +256,7 @@ export function saveConfig(partial = {}) {
     opencodeRetrieval: { ...current.opencodeRetrieval, ...partial.opencodeRetrieval },
     rules: nextRules,
     hooks: nextHooks,
+    platforms: partial.platforms && typeof partial.platforms === "object" ? partial.platforms : current.platforms,
   };
   const next = normalizeConfig(merged);
   atomicWriteText(getConfigPath(), JSON.stringify(next, null, 2) + "\n");
@@ -637,16 +649,48 @@ export function mergeEffectiveConfig(globalCfg, overrides) {
     hooks: { ...globalCfg.hooks, ...(overrides.hooks || {}) },
     rules: { ...globalCfg.rules, ...(overrides.rules || {}) },
     opencodeRetrieval: { ...globalCfg.opencodeRetrieval, ...(overrides.opencodeRetrieval || {}) },
+    platforms: globalCfg.platforms || {},
   });
 }
 
-export function loadEffectiveConfig({ platform = "", sessionId = "", sessionKey = "", now = Date.now() } = {}) {
+export function loadPlatformConfig(platform) {
+  const plat = String(platform || "").trim().toLowerCase();
   const globalCfg = loadConfig();
+  if (!HARNESS_PLATFORMS.includes(plat)) return globalCfg;
+  const platOverrides = globalCfg.platforms?.[plat];
+  if (!platOverrides) return globalCfg;
+  return mergeEffectiveConfig(globalCfg, platOverrides);
+}
+
+export function saveHarnessConfig(platform, patch = {}, { replace = false } = {}) {
+  const plat = String(platform || "").trim().toLowerCase();
+  if (!HARNESS_PLATFORMS.includes(plat)) {
+    throw new Error(`Unknown harness platform: ${platform}`);
+  }
+  const current = loadConfig();
+  const cleanPatch = sanitizeOverridePatch(patch);
+  const nextPlat = mergeOverrides(current.platforms?.[plat], cleanPatch, replace);
+  const nextPlatforms = { ...(current.platforms || {}) };
+  if (Object.keys(nextPlat).length === 0) {
+    delete nextPlatforms[plat];
+  } else {
+    nextPlatforms[plat] = nextPlat;
+  }
+  saveConfig({ platforms: nextPlatforms });
+  return loadPlatformConfig(plat);
+}
+
+export function resetHarnessConfig(platform) {
+  return saveHarnessConfig(platform, {}, { replace: true });
+}
+
+export function loadEffectiveConfig({ platform = "", sessionId = "", sessionKey = "", now = Date.now() } = {}) {
   const target = resolveSessionTarget({ platform, sessionId, sessionKey });
-  if (!target.sessionId) return globalCfg;
+  const baseCfg = HARNESS_PLATFORMS.includes(target.platform) ? loadPlatformConfig(target.platform) : loadConfig();
+  if (!target.sessionId) return baseCfg;
   const record = getSessionOverride(target.platform, target.sessionId, { now });
-  if (!record?.overrides) return globalCfg;
-  return mergeEffectiveConfig(globalCfg, record.overrides);
+  if (!record?.overrides) return baseCfg;
+  return mergeEffectiveConfig(baseCfg, record.overrides);
 }
 
 export function saveSessionOverride(targetOpts = {}, patch = {}, { replace = false, now = Date.now() } = {}) {
@@ -679,14 +723,14 @@ export function saveSessionOverride(targetOpts = {}, patch = {}, { replace = fal
       .slice(0, 200)
   );
   atomicWriteText(storePath, JSON.stringify({ sessions: capped }, null, 2) + "\n");
-  const globalCfg = loadConfig();
+  const baseCfg = HARNESS_PLATFORMS.includes(target.platform) ? loadPlatformConfig(target.platform) : loadConfig();
   const stored = capped[target.key] || null;
   return {
     key: target.key,
     platform: target.platform,
     sessionId: target.sessionId,
     overrides: stored?.overrides || null,
-    effectiveConfig: mergeEffectiveConfig(globalCfg, stored?.overrides),
+    effectiveConfig: mergeEffectiveConfig(baseCfg, stored?.overrides),
   };
 }
 
@@ -884,17 +928,25 @@ export function applyConfigureArgs(
   }
   if (Object.keys(rulesObj).length) rulePatch.rules = rulesObj;
 
+  const plat = String(platform || "").trim().toLowerCase();
+
   if (scope === "session") {
     let targetSessionId = "";
     let resolvedSource = "";
     if (typeof args.session_id === "string" && args.session_id.trim()) {
-      targetSessionId = args.session_id.trim();
+      const parsedArg = parseSessionKey(args.session_id.trim(), plat);
+      if (plat && parsedArg.platform !== plat) {
+        return {
+          error: `Cross-harness session override is not allowed (${parsedArg.platform} vs ${plat}).`,
+        };
+      }
+      targetSessionId = parsedArg.sessionId;
       resolvedSource = "arg";
     } else if (detectedSessionId && detectedSessionId !== "mcp") {
       targetSessionId = detectedSessionId;
       resolvedSource = sessionIdSource || "env";
     } else {
-      const latest = resolveLatestSessionId(platform);
+      const latest = resolveLatestSessionId(plat);
       if (latest) {
         targetSessionId = latest;
         resolvedSource = "latest_active";
@@ -904,47 +956,65 @@ export function applyConfigureArgs(
     if (!targetSessionId) {
       return {
         error:
-          "Could not determine active session_id. Pass session_id explicitly (e.g. your Conversation ID) or select a session in the Web Config UI.",
+          "Could not determine active session_id. Pass session_id explicitly (e.g. your Conversation ID) or use the Session Rules tab inside a session.",
       };
     }
 
-    const globalConfig = Object.keys(globalPatch).length ? saveConfig(globalPatch) : loadConfig();
+    if (Object.keys(globalPatch).length) saveConfig(globalPatch);
+    const harnessBase = HARNESS_PLATFORMS.includes(plat) ? loadPlatformConfig(plat) : loadConfig();
     if (args.reset_session) {
-      const res = clearSessionOverride({ platform, sessionId: targetSessionId });
+      const res = clearSessionOverride({ platform: plat, sessionId: targetSessionId });
       return {
         scope: "session",
+        platform: plat,
         sessionKey: res.key,
         sessionId: targetSessionId,
         sessionIdSource: resolvedSource,
         reset: true,
-        globalConfig,
+        globalConfig: harnessBase,
         sessionOverrides: null,
-        effectiveConfig: globalConfig,
+        effectiveConfig: harnessBase,
       };
     }
 
     if (Object.keys(rulePatch).length) {
-      const res = saveSessionOverride({ platform, sessionId: targetSessionId }, rulePatch);
+      const res = saveSessionOverride({ platform: plat, sessionId: targetSessionId }, rulePatch);
       return {
         scope: "session",
+        platform: plat,
         sessionKey: res.key,
         sessionId: targetSessionId,
         sessionIdSource: resolvedSource,
-        globalConfig,
+        globalConfig: harnessBase,
         sessionOverrides: res.overrides,
         effectiveConfig: res.effectiveConfig,
       };
     }
 
-    const existing = getSessionOverride(platform, targetSessionId);
+    const existing = getSessionOverride(plat, targetSessionId);
     return {
       scope: "session",
-      sessionKey: parseSessionKey(targetSessionId, platform).key,
+      platform: plat,
+      sessionKey: parseSessionKey(targetSessionId, plat).key,
       sessionId: targetSessionId,
       sessionIdSource: resolvedSource,
-      globalConfig,
+      globalConfig: harnessBase,
       sessionOverrides: existing?.overrides || null,
-      effectiveConfig: loadEffectiveConfig({ platform, sessionId: targetSessionId }),
+      effectiveConfig: loadEffectiveConfig({ platform: plat, sessionId: targetSessionId }),
+    };
+  }
+
+  if (HARNESS_PLATFORMS.includes(plat)) {
+    if (Object.keys(globalPatch).length) saveConfig(globalPatch);
+    const harnessConfig = Object.keys(rulePatch).length
+      ? saveHarnessConfig(plat, rulePatch)
+      : loadPlatformConfig(plat);
+    return {
+      scope: "global",
+      platform: plat,
+      globalConfig: harnessConfig,
+      sessionOverrides: null,
+      effectiveConfig: harnessConfig,
     };
   }
 

@@ -257,7 +257,7 @@ export function apply(ctx) {
       order,
       interpolate: false,
       text: () => {
-        const cfg = loadConfig();
+        const cfg = loadEffectiveConfig({ platform: "dsh" });
         if (!shouldRunHook(cfg, "sessionBrief")) return "";
         return [
           "[dshqdrant-teamMemory]",
@@ -624,6 +624,7 @@ export function apply(ctx) {
     const apiHandler = createApiHandler({
       apiPrefix: API_PREFIX,
       uiTitle: "dshqdrant-teamMemory",
+      lockedPlatform: "dsh",
     });
 
     async function handler(req, res) {

@@ -4,6 +4,7 @@ import http from "node:http";
 import path from "node:path";
 
 import {
+  HARNESS_PLATFORMS,
   addPolicyRule,
   clearSessionOverride,
   ensureDefaultConfigExists,
@@ -15,10 +16,12 @@ import {
   listSessionOverrides,
   loadConfig,
   loadEffectiveConfig,
+  loadPlatformConfig,
   parseSessionKey,
   readPolicyState,
   removePolicyRule,
   saveConfig,
+  saveHarnessConfig,
   saveSessionOverride,
   writePolicyRaw,
 } from "./config.js";
@@ -43,13 +46,15 @@ const MASKED_SECRET = "***";
 const MUTATING_METHODS = new Set(["POST", "PUT", "DELETE", "PATCH"]);
 
 function maskConfigForClient(cfg) {
-  return {
+  const out = {
     ...cfg,
     qdrantApiKey: cfg.qdrantApiKey ? MASKED_SECRET : "",
     openaiApiKey: cfg.openaiApiKey ? MASKED_SECRET : "",
     hasQdrantApiKey: Boolean(cfg.qdrantApiKey),
     hasOpenaiApiKey: Boolean(cfg.openaiApiKey),
   };
+  delete out.platforms;
+  return out;
 }
 
 function isLocalHostHeader(host) {
@@ -196,9 +201,17 @@ export function createApiHandler(options = {}) {
     uiTitle = "agyqdrant-teamMemory",
     serveHtmlAtRoot = false,
     requireLocalHost = serveHtmlAtRoot,
+    lockedPlatform = "",
+    defaultPlatform = "",
     extraOverview = null,
     extraRoutes = null,
   } = options;
+  const locked = String(lockedPlatform || "").trim().toLowerCase();
+  const isForbiddenPlatform = (plat) => Boolean(locked && plat && plat !== locked);
+  const filterOverridesMap = (map = {}) => {
+    if (!locked) return map;
+    return Object.fromEntries(Object.entries(map).filter(([, v]) => v?.platform === locked));
+  };
 
   return async function apiHandler(req, res) {
     const parsed = new URL(req.url ?? "/", "http://localhost");
@@ -242,47 +255,70 @@ export function createApiHandler(options = {}) {
           listRepos(cfg).catch(() => []),
         ]);
         const policy = readPolicyState();
-        const telemetry = readTelemetry({ limit: 50 });
-        const sessionOverrides = listSessionOverrides();
-        const activeSessions = listActiveSessions();
-        const knownSessions = buildKnownSessions(telemetry.sessions, activeSessions, sessionOverrides);
-        const extra = typeof extraOverview === "function" ? await extraOverview(cfg) : {};
+        const telemetry = readTelemetry({ platform: locked || "", limit: 50 });
+        const telemetrySessions = locked
+          ? (telemetry.sessions || []).filter((s) => s.platform === locked)
+          : (telemetry.sessions || []);
+        const allOverrides = listSessionOverrides();
+        const sessionOverrides = filterOverridesMap(allOverrides);
+        const activeSessions = listActiveSessions().filter((s) => !locked || s.platform === locked);
+        const knownSessions = buildKnownSessions(telemetrySessions, activeSessions, sessionOverrides);
+        const viewCfg = locked ? loadPlatformConfig(locked) : cfg;
+        const platformConfigs = locked
+          ? undefined
+          : Object.fromEntries(HARNESS_PLATFORMS.map((p) => [p, maskConfigForClient(loadPlatformConfig(p))]));
+        const extra = typeof extraOverview === "function" ? await extraOverview(viewCfg) : {};
         return sendJson(res, 200, {
           configPath: getConfigPath(),
-          config: maskConfigForClient(cfg),
+          lockedPlatform: locked,
+          defaultPlatform: locked || String(defaultPlatform || "antigravity").toLowerCase(),
+          config: maskConfigForClient(viewCfg),
+          ...(platformConfigs ? { platformConfigs } : {}),
           health,
           repos,
           policy,
           sessionOverrides,
           knownSessions,
           telemetrySummary: telemetry.summary,
-          telemetrySessions: telemetry.sessions,
+          telemetrySessions,
           ...extra,
         });
       }
 
       if (routePath === "/session-overrides" && method === "GET") {
-        const sessionOverrides = listSessionOverrides();
-        const telemetry = readTelemetry({ limit: 1 });
-        const knownSessions = buildKnownSessions(telemetry.sessions, listActiveSessions(), sessionOverrides);
+        const sessionOverrides = filterOverridesMap(listSessionOverrides());
+        const telemetry = readTelemetry({ platform: locked || "", limit: 1 });
+        const telemetrySessions = locked
+          ? (telemetry.sessions || []).filter((s) => s.platform === locked)
+          : (telemetry.sessions || []);
+        const activeSessions = listActiveSessions().filter((s) => !locked || s.platform === locked);
+        const knownSessions = buildKnownSessions(telemetrySessions, activeSessions, sessionOverrides);
         return sendJson(res, 200, { sessionOverrides, knownSessions });
       }
 
       if (routePath === "/session-overrides/effective" && method === "GET") {
         const sessionKey = parsed.searchParams.get("session_key") || "";
-        const platform = parsed.searchParams.get("platform") || "";
+        const platform = parsed.searchParams.get("platform") || locked;
         const sessionId = parsed.searchParams.get("session_id") || "";
-        const target = sessionKey ? parseSessionKey(sessionKey, platform) : parseSessionKey(sessionId, platform);
+        const target = sessionKey
+          ? parseSessionKey(sessionKey, platform || locked)
+          : parseSessionKey(sessionId, platform || locked);
         if (!target.sessionId) {
           return sendJson(res, 400, { error: "session_key or session_id is required" });
         }
+        if (isForbiddenPlatform(target.platform)) {
+          return sendJson(res, 403, { error: "Cross-harness session access is forbidden" });
+        }
         const record = getSessionOverride(target.platform, target.sessionId);
+        const basePlatCfg = HARNESS_PLATFORMS.includes(target.platform)
+          ? loadPlatformConfig(target.platform)
+          : cfg;
         const effective = loadEffectiveConfig({ platform: target.platform, sessionId: target.sessionId });
         return sendJson(res, 200, {
           key: target.key,
           platform: target.platform,
           sessionId: target.sessionId,
-          globalConfig: maskConfigForClient(cfg),
+          globalConfig: maskConfigForClient(basePlatCfg),
           overrides: record?.overrides || null,
           effectiveConfig: maskConfigForClient(effective),
         });
@@ -291,10 +327,13 @@ export function createApiHandler(options = {}) {
       if (routePath === "/session-overrides" && method === "PUT") {
         const body = await readJsonBody(req);
         const target = body?.sessionKey
-          ? parseSessionKey(body.sessionKey, body.platform || "")
-          : parseSessionKey(body?.sessionId || "", body?.platform || "");
+          ? parseSessionKey(body.sessionKey, body.platform || locked)
+          : parseSessionKey(body?.sessionId || "", body?.platform || locked);
         if (!target.sessionId) {
           return sendJson(res, 400, { error: "sessionKey or sessionId is required" });
+        }
+        if (isForbiddenPlatform(target.platform)) {
+          return sendJson(res, 403, { error: "Cross-harness session access is forbidden" });
         }
         const saved = saveSessionOverride(
           { platform: target.platform, sessionId: target.sessionId },
@@ -307,30 +346,50 @@ export function createApiHandler(options = {}) {
           sessionId: saved.sessionId,
           overrides: saved.overrides,
           effectiveConfig: maskConfigForClient(saved.effectiveConfig),
-          sessionOverrides: listSessionOverrides(),
+          sessionOverrides: filterOverridesMap(listSessionOverrides()),
         });
       }
 
       if ((routePath === "/session-overrides/reset" && method === "POST") || (routePath === "/session-overrides" && method === "DELETE")) {
         const body = method === "POST" ? await readJsonBody(req) : {};
         const sessionKey = body?.sessionKey || parsed.searchParams.get("session_key") || "";
-        const platform = body?.platform || parsed.searchParams.get("platform") || "";
+        const platform = body?.platform || parsed.searchParams.get("platform") || locked;
         const sessionId = body?.sessionId || parsed.searchParams.get("session_id") || "";
-        const target = sessionKey ? parseSessionKey(sessionKey, platform) : parseSessionKey(sessionId, platform);
+        const target = sessionKey
+          ? parseSessionKey(sessionKey, platform || locked)
+          : parseSessionKey(sessionId, platform || locked);
         if (!target.sessionId) {
           return sendJson(res, 400, { error: "sessionKey or sessionId is required" });
+        }
+        if (isForbiddenPlatform(target.platform)) {
+          return sendJson(res, 403, { error: "Cross-harness session access is forbidden" });
         }
         const resReset = clearSessionOverride({ platform: target.platform, sessionId: target.sessionId });
         return sendJson(res, 200, {
           ...resReset,
-          sessionOverrides: listSessionOverrides(),
+          sessionOverrides: filterOverridesMap(listSessionOverrides()),
         });
       }
 
       if (routePath === "/telemetry" && method === "GET") {
         const sid = parsed.searchParams.get("session_id") || "";
+        const reqPlat = String(parsed.searchParams.get("platform") || "").trim().toLowerCase();
+        if (isForbiddenPlatform(reqPlat)) {
+          return sendJson(res, 403, { error: "Cross-harness telemetry access is forbidden" });
+        }
+        if (locked && sid.includes(":")) {
+          const parsedSid = parseSessionKey(sid, locked);
+          if (isForbiddenPlatform(parsedSid.platform)) {
+            return sendJson(res, 403, { error: "Cross-harness telemetry access is forbidden" });
+          }
+        }
         const lim = parsePositiveIntParam(parsed.searchParams.get("limit"), 300, 500);
-        return sendJson(res, 200, readTelemetry({ sessionId: sid, platform: parsed.searchParams.get("platform") || "", limit: lim }));
+        const tel = readTelemetry({ sessionId: sid, platform: locked || reqPlat, limit: lim });
+        if (locked) {
+          tel.sessions = (tel.sessions || []).filter((s) => s.platform === locked);
+          tel.platforms = (tel.platforms || []).filter((p) => p.platform === locked);
+        }
+        return sendJson(res, 200, tel);
       }
 
       if (routePath === "/telemetry/clear" && method === "POST") {
@@ -338,7 +397,17 @@ export function createApiHandler(options = {}) {
       }
 
       if (routePath === "/config" && method === "GET") {
-        return sendJson(res, 200, { configPath: getConfigPath(), config: maskConfigForClient(cfg) });
+        const reqPlat = String(parsed.searchParams.get("platform") || "").trim().toLowerCase();
+        if (isForbiddenPlatform(reqPlat)) {
+          return sendJson(res, 403, { error: "Cross-harness configuration access is forbidden" });
+        }
+        const targetPlat = locked || (HARNESS_PLATFORMS.includes(reqPlat) ? reqPlat : "");
+        const targetCfg = targetPlat ? loadPlatformConfig(targetPlat) : cfg;
+        return sendJson(res, 200, {
+          configPath: getConfigPath(),
+          ...(targetPlat ? { platform: targetPlat } : {}),
+          config: maskConfigForClient(targetCfg),
+        });
       }
 
       if (routePath === "/config" && method === "PUT") {
@@ -348,6 +417,34 @@ export function createApiHandler(options = {}) {
         if (patch.openaiApiKey === MASKED_SECRET) delete patch.openaiApiKey;
         delete patch.hasQdrantApiKey;
         delete patch.hasOpenaiApiKey;
+
+        const reqPlat = String(patch.platform || parsed.searchParams.get("platform") || "").trim().toLowerCase();
+        if (isForbiddenPlatform(reqPlat)) {
+          return sendJson(res, 403, { error: "Cross-harness configuration is forbidden" });
+        }
+        delete patch.platform;
+        delete patch.platforms;
+
+        const targetPlat = locked || (HARNESS_PLATFORMS.includes(reqPlat) ? reqPlat : "");
+        if (targetPlat) {
+          const ruleKeys = new Set(["hooks", "rules", "handoffNudgeSteps", "opencodeRetrieval"]);
+          const rulePatch = {};
+          const infraPatch = {};
+          for (const [k, v] of Object.entries(patch)) {
+            if (ruleKeys.has(k)) rulePatch[k] = v;
+            else infraPatch[k] = v;
+          }
+          if (Object.keys(infraPatch).length) saveConfig(infraPatch);
+          const savedPlat = Object.keys(rulePatch).length
+            ? saveHarnessConfig(targetPlat, rulePatch)
+            : loadPlatformConfig(targetPlat);
+          return sendJson(res, 200, {
+            configPath: getConfigPath(),
+            platform: targetPlat,
+            config: maskConfigForClient(savedPlat),
+          });
+        }
+
         const saved = saveConfig(patch);
         return sendJson(res, 200, { configPath: getConfigPath(), config: maskConfigForClient(saved) });
       }
@@ -584,7 +681,7 @@ export async function ensureDetachedConfigUi(scriptPath) {
   }
 }
 
-export async function runConfigUiCli({ uiTitle = "qdrant-teamMemory", scriptPath }) {
+export async function runConfigUiCli({ uiTitle = "qdrant-teamMemory", scriptPath, defaultPlatform = "" }) {
   const cfg = ensureDefaultConfigExists();
   const port = Number(process.env.PORT || cfg.configUiPort || 8769);
   const arg = String(process.argv[2] || "").trim().toLowerCase();
@@ -634,6 +731,7 @@ export async function runConfigUiCli({ uiTitle = "qdrant-teamMemory", scriptPath
     apiPrefix: "/api",
     uiTitle,
     serveHtmlAtRoot: true,
+    defaultPlatform,
   });
   const server = http.createServer((req, res) => {
     void handler(req, res);

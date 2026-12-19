@@ -26,11 +26,14 @@ import {
   listActiveSessions,
   loadConfig,
   loadEffectiveConfig,
+  loadPlatformConfig,
   normalizeConfig,
   readPolicyState,
   removePolicyRule,
+  resetHarnessConfig,
   resolveLatestSessionId,
   saveConfig,
+  saveHarnessConfig,
   saveSessionOverride,
   shouldRunHook,
   touchActiveSession,
@@ -1795,7 +1798,7 @@ test("configure_team_memory MCP tool updates global and per-session rules/RTK in
     assert.equal(agyReset.sessionOverrides, null);
     assert.equal(agyReset.effectiveConfig.rules.largeFileMaxLines, 1500);
 
-    // Codex MCP using CODEX_THREAD_ID env var
+    // Codex MCP using CODEX_THREAD_ID env var — Codex inherits default 400 (unaffected by Antigravity's 1500)
     const codexSess = await callMcp(
       path.join(CODEX_DIR, "bin/mcp-server.mjs"),
       { scope: "session", large_file_max_lines: 0 },
@@ -1804,8 +1807,87 @@ test("configure_team_memory MCP tool updates global and per-session rules/RTK in
     assert.equal(codexSess.sessionId, "codex-thread-9");
     assert.equal(codexSess.sessionIdSource, "env");
     assert.equal(codexSess.effectiveConfig.rules.largeFileBlock, false);
-    assert.equal(codexSess.effectiveConfig.rules.largeFileMaxLines, 1500);
+    assert.equal(codexSess.effectiveConfig.rules.largeFileMaxLines, 400);
   } finally {
+    env.cleanup();
+  }
+});
+
+test("per-harness config and lockedPlatform HTTP API enforce strict harness isolation", async () => {
+  const env = withTempEnv();
+  const handler = createApiHandler({ lockedPlatform: "dsh" });
+  const server = http.createServer(handler);
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const baseUrl = `http://127.0.0.1:${server.address().port}/api`;
+  try {
+    saveConfig({ qdrantUrl: "http://127.0.0.1:19999" });
+    saveHarnessConfig("antigravity", { rules: { largeFileMaxLines: 2500 }, hooks: { rtkRewrite: false } });
+    saveSessionOverride({ platform: "antigravity", sessionId: "agy-s1" }, { rules: { enabled: false } });
+    saveSessionOverride({ platform: "dsh", sessionId: "dsh-s1" }, { rules: { largeFileMaxLines: 4000 } });
+    touchActiveSession("antigravity", "agy-s1");
+    touchActiveSession("dsh", "dsh-s1");
+    recordEvent({ platform: "antigravity", sessionId: "agy-s1", event: "read_guard_large", tokensSavedEst: 500 });
+    recordEvent({ platform: "dsh", sessionId: "dsh-s1", event: "rtk_compress", tokensSavedEst: 250 });
+
+    // Changing DSH does not mutate Antigravity or Codex
+    let res = await fetch(`${baseUrl}/config`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ rules: { enabled: false, largeFileMaxLines: 800 }, hooks: { rtkRewrite: false } }),
+    });
+    assert.equal(res.status, 200);
+    const putCfg = await res.json();
+    assert.equal(putCfg.platform, "dsh");
+    assert.equal(putCfg.config.rules.enabled, false);
+    assert.equal(putCfg.config.rules.largeFileMaxLines, 800);
+    assert.equal(loadPlatformConfig("antigravity").rules.largeFileMaxLines, 2500);
+    assert.equal(loadPlatformConfig("antigravity").rules.enabled, true);
+    assert.equal(loadPlatformConfig("codex").rules.largeFileMaxLines, 400);
+
+    // Overview and telemetry on lockedPlatform=dsh only expose DSH
+    res = await fetch(`${baseUrl}/overview`);
+    assert.equal(res.status, 200);
+    const ov = await res.json();
+    assert.equal(ov.lockedPlatform, "dsh");
+    assert.equal(ov.platformConfigs, undefined);
+    assert.equal(ov.config.platforms, undefined);
+    assert.deepEqual(Object.keys(ov.sessionOverrides), ["dsh:dsh-s1"]);
+    assert.ok(ov.knownSessions.every((s) => s.platform === "dsh"));
+    assert.ok(ov.telemetrySessions.every((s) => s.platform === "dsh"));
+
+    // Cross-harness access is rejected with 403
+    assert.equal((await fetch(`${baseUrl}/config?platform=antigravity`)).status, 403);
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/config`, {
+          method: "PUT",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ platform: "antigravity", rules: { enabled: false } }),
+        })
+      ).status,
+      403
+    );
+    assert.equal((await fetch(`${baseUrl}/telemetry?platform=antigravity`)).status, 403);
+    assert.equal(
+      (await fetch(`${baseUrl}/session-overrides/effective?session_key=${encodeURIComponent("antigravity:agy-s1")}`)).status,
+      403
+    );
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/session-overrides`, {
+          method: "PUT",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ sessionKey: "antigravity:agy-s1", overrides: { rules: { enabled: false } } }),
+        })
+      ).status,
+      403
+    );
+
+    resetHarnessConfig("dsh");
+    assert.equal(loadPlatformConfig("dsh").rules.largeFileMaxLines, 400);
+    assert.equal(loadPlatformConfig("antigravity").rules.largeFileMaxLines, 2500);
+  } finally {
+    await new Promise((r) => server.close(r));
     env.cleanup();
   }
 });
