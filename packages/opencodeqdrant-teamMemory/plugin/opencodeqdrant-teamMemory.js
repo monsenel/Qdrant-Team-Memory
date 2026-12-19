@@ -49,6 +49,7 @@ function getSessionState(sessionKey) {
       reads: new Map(),
       largeWarned: new Set(),
       retrieval: retrievalState(),
+      promptReminders: new Map(),
       seenUsageIds: new Set(),
       totalSteps: 0,
       lastNudgeStep: 0,
@@ -148,6 +149,7 @@ function handleBeforeTool(toolName, args, directory, sessionKey) {
   if (st.directory !== directory) {
     st.directory = directory;
     st.retrieval = retrievalState();
+    st.promptReminders.clear();
   }
   st.totalSteps += 1;
 
@@ -445,6 +447,7 @@ async function buildPromptReminders(sessionKey, directory, promptText) {
   if (st.directory !== directory) {
     st.directory = directory;
     st.retrieval = retrievalState();
+    st.promptReminders.clear();
   }
   st.totalSteps += 1;
 
@@ -504,15 +507,112 @@ async function handleChatMessage(sessionKey, directory, output) {
   }
 }
 
-async function handleSessionPrompt(sessionKey, directory, event) {
-  try {
-    if (!event || !event.prompt || typeof event.prompt.text !== "string") return;
-    if (event.prompt.text.includes("<system-reminder>\n[team-memory")) return;
-    if (event.prompt.text.trim().startsWith("/")) return;
-    const reminders = await buildPromptReminders(sessionKey, directory, event.prompt.text);
-    if (!reminders.length) return;
+function isUserMessage(msg) {
+  return Boolean(msg && (msg.role === "user" || msg.info?.role === "user"));
+}
+
+function extractMessageText(msg) {
+  if (!msg) return "";
+  if (typeof msg.content === "string") return msg.content.trim();
+  if (Array.isArray(msg.content)) return extractUserPromptText(msg.content);
+  if (Array.isArray(msg.parts)) return extractUserPromptText(msg.parts);
+  return "";
+}
+
+function messageHasTeamMemory(msg) {
+  if (!msg) return false;
+  if (typeof msg.content === "string") return msg.content.includes("[team-memory");
+  const list = Array.isArray(msg.content) ? msg.content : Array.isArray(msg.parts) ? msg.parts : null;
+  if (!list) return false;
+  return list.some((p) => typeof p?.text === "string" && p.text.includes("[team-memory"));
+}
+
+function userMessageKey(msg, userTurnIndex, promptText) {
+  const id = msg?.id || msg?.info?.id || msg?.metadata?.id;
+  if (id) return `id:${id}`;
+  const digest = crypto.createHash("sha1").update(promptText).digest("hex").slice(0, 12);
+  return `turn:${userTurnIndex}:${digest}`;
+}
+
+function appendRemindersToMessage(messages, index, reminders) {
+  const msg = messages[index];
+  if (!msg || !reminders.length || messageHasTeamMemory(msg)) return false;
+  if (Array.isArray(msg.content)) {
+    const extra = reminders.map((r) => ({ type: "text", text: r }));
+    try {
+      msg.content.push(...extra);
+      return true;
+    } catch {
+      messages[index] = { ...msg, content: [...msg.content, ...extra] };
+      return true;
+    }
+  }
+  if (Array.isArray(msg.parts)) {
+    const extra = reminders.map((r) => ({ type: "text", text: r, synthetic: true }));
+    try {
+      msg.parts.push(...extra);
+      return true;
+    } catch {
+      messages[index] = { ...msg, parts: [...msg.parts, ...extra] };
+      return true;
+    }
+  }
+  if (typeof msg.content === "string") {
     const block = reminders.join("\n");
-    event.prompt.text = event.prompt.text ? `${event.prompt.text}\n\n${block}` : block;
+    const nextText = msg.content ? `${msg.content}\n\n${block}` : block;
+    try {
+      msg.content = nextText;
+      return true;
+    } catch {
+      messages[index] = { ...msg, content: nextText };
+      return true;
+    }
+  }
+  return false;
+}
+
+async function handleSessionContext(sessionKey, directory, event) {
+  try {
+    if (!event || !Array.isArray(event.messages) || !event.messages.length) return;
+    const st = getSessionState(sessionKey);
+    if (st.directory !== directory) {
+      st.directory = directory;
+      st.retrieval = retrievalState();
+      st.promptReminders.clear();
+    }
+
+    const userIndices = [];
+    for (let i = 0; i < event.messages.length; i += 1) {
+      if (isUserMessage(event.messages[i])) userIndices.push(i);
+    }
+    if (!userIndices.length) return;
+
+    const lastUserPos = userIndices.length - 1;
+    for (let u = 0; u < userIndices.length; u += 1) {
+      const msgIdx = userIndices[u];
+      const msg = event.messages[msgIdx];
+      if (messageHasTeamMemory(msg)) continue;
+      const promptText = extractMessageText(msg);
+      if (!promptText || promptText.trim().startsWith("/")) continue;
+
+      const key = userMessageKey(msg, u, promptText);
+      let reminders = st.promptReminders.get(key);
+      if (reminders === undefined) {
+        if (u !== lastUserPos) continue;
+        const retrievalBefore = st.retrieval;
+        reminders = await buildPromptReminders(sessionKey, directory, promptText);
+        if (st.retrieval !== retrievalBefore) continue;
+        st.promptReminders.set(key, reminders);
+        if (st.promptReminders.size > 120) {
+          const oldest = st.promptReminders.keys().next().value;
+          if (oldest !== undefined) st.promptReminders.delete(oldest);
+        }
+      }
+
+      if (reminders.length) {
+        appendRemindersToMessage(event.messages, msgIdx, reminders);
+      }
+    }
   } catch {
     // fail open
   }
@@ -559,6 +659,7 @@ export default {
             st.reads.clear();
             st.largeWarned.clear();
             st.retrieval = retrievalState();
+            st.promptReminders.clear();
             return;
           }
           if (event?.type !== "message.updated") return;
@@ -627,13 +728,26 @@ export default {
     }
 
     if (typeof ctx?.session?.hook === "function") {
-      await ctx.session.hook("prompt", async (event) => {
-        await handleSessionPrompt(
-          String(event?.sessionID || getDir() || "opencode"),
+      await ctx.session.hook("context", async (event) => {
+        await handleSessionContext(
+          String(event?.sessionID || event?.sessionId || event?.session?.id || getDir() || "opencode"),
           getDir(),
           event
         );
       });
+
+      try {
+        await ctx.session.hook("compaction", (event) => {
+          const sid = String(event?.sessionID || event?.sessionId || event?.session?.id || getDir() || "opencode");
+          const st = getSessionState(sid);
+          st.reads.clear();
+          st.largeWarned.clear();
+          st.retrieval = retrievalState();
+          st.promptReminders.clear();
+        });
+      } catch {
+        // compaction hook optional
+      }
     }
   },
 };
