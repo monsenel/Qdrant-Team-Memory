@@ -4,6 +4,7 @@ import { areRulesEnabled, isPathAllowed, shouldRunHook } from "./config.js";
 import { embedBatch } from "./embedder.js";
 import {
   buildCompactBrief,
+  computeCheckoutId,
   computeRepoId,
   isLowSignalPrompt,
   normalizePromptForRetrieval,
@@ -70,8 +71,9 @@ export async function retrieveContext(directory, prompt, state, cfg, meta, sourc
   const root = resolveRepoRoot(directory);
   if (!isPathAllowed(root).allowed) return [];
   const repoId = computeRepoId(root);
+  const checkoutId = computeCheckoutId(root, repoId);
   const start = Date.now();
-  const fingerprint = createHash("sha256").update(JSON.stringify([repoId, query, memory, code, source])).digest("hex");
+  const fingerprint = createHash("sha256").update(JSON.stringify([checkoutId, query, memory, code, source])).digest("hex");
   if (promptMode && !brief && start - (state.recent.get(fingerprint) || 0) < 60000) return [];
   const scoped = { ...meta, repoId };
   const controller = new AbortController();
@@ -97,12 +99,12 @@ export async function retrieveContext(directory, prompt, state, cfg, meta, sourc
   }
   const latencyMs = Date.now() - start;
   const blocks = [];
-  function block(event, text, keys, detail) {
+  function block(event, text, keys, detail, memoryIds) {
     if (!text) return;
     blocks.push({ text, keys, commit(delivered = text) {
       for (const key of keys) remember(state.seen, key);
       if (event === "session_start") state.briefSent = true;
-      recordEvent({ ...scoped, event, detail, latencyMs, contextBytes: Buffer.byteLength(delivered), tokensSavedEst: 0, ok: true });
+      recordEvent({ ...scoped, event, detail, memoryIds, latencyMs, contextBytes: Buffer.byteLength(delivered), tokensSavedEst: 0, ok: true });
     } });
   }
   if (promptMode && relevant && (!code || (done.code && !done.code.unavailable)) &&
@@ -112,9 +114,10 @@ export async function retrieveContext(directory, prompt, state, cfg, meta, sourc
   }
   const intro = done.brief?.text?.slice(0, opt.briefChars);
   if (intro && !state.briefSent) {
-    const keys = Array.from(intro.matchAll(/^- \[\w+\] \(([^)]+)\) /gm), (m) => "memory:" + m[1]);
+    const keys = Array.from(intro.matchAll(/^- \[\w+\] \(([^)]+)\) (?=\S)/gm), (m) => "memory:" + m[1]);
     const briefText = intro.replace(/\nActive memories: none recorded yet[.]?$/, "").replace(/[<>]/g, "");
-    block("session_start", briefText, keys, keys.length + " memories");
+    block("session_start", briefText, keys, keys.length + " memories",
+      done.brief.memoryIds?.slice(0,keys.length));
   }
   for (const type of ["memory", "code"]) {
     if (!jobs[type]) continue;
@@ -123,7 +126,7 @@ export async function retrieveContext(directory, prompt, state, cfg, meta, sourc
     const hits = done[type]?.results || [];
     const ok = !!done[type] && !done[type].unavailable;
     let text = isCode ? "[team-memory code hints]" : "[team-memory recall · notes only]";
-    const keys = [];
+    const keys = [], memoryIds = [];
     for (const hit of hits) {
       if (!(hit.score >= (isCode ? 0.48 : 0.55))) continue;
       let key, line;
@@ -131,7 +134,7 @@ export async function retrieveContext(directory, prompt, state, cfg, meta, sourc
         const rel = hit.file_path;
         if (!rel || !hit.symbol_name || path.isAbsolute(rel) || rel.split(/[\\/]/).includes("..") ||
             !isPathAllowed(path.resolve(root, rel)).allowed) continue;
-        key = `code:${rel}:${hit.symbol_name}:${hit.start_line}`;
+        key = `code:${checkoutId}:${rel}:${hit.symbol_name}:${hit.start_line}`;
         line = `- ${clean(rel)}:L${hit.start_line}-${hit.end_line} (${clean(hit.symbol_name)})`;
       } else {
         if (!hit.id || !clean(hit.content)) continue;
@@ -143,11 +146,12 @@ export async function retrieveContext(directory, prompt, state, cfg, meta, sourc
       if (text.length + line.length + 1 > cap) continue;
       text += "\n" + line;
       keys.push(key);
+      if (!isCode) memoryIds.push(hit.id);
       if (keys.length === 3) break;
     }
     recordEvent({ ...scoped, event: isCode ? "auto_search_code" : "auto_search_memory", ok, latencyMs,
       detail: source + " · " + (ok ? hits.length + " hits" : controller.signal.aborted ? "timeout" : "unavailable") });
-    if (keys.length) block(isCode ? "code_hints" : "memory_hints", text, keys, source + " · " + keys.length + " results");
+    if (keys.length) block(isCode ? "code_hints" : "memory_hints", text, keys, source + " · " + keys.length + " results", isCode ? undefined : memoryIds);
   }
   return blocks;
 }

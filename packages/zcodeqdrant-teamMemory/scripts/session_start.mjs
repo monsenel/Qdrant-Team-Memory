@@ -11,7 +11,7 @@ import {
   touchActiveSession,
 } from "../core/config.js";
 import {
-  formatSessionBrief,
+  formatSessionBrief, deliveredMemoryIds,
   getRepoContext,
   gitMetadata,
   resolveRepoRoot,
@@ -80,7 +80,7 @@ async function main() {
   let brief = "";
   try {
     const ctxData = await Promise.race([
-      getRepoContext(repoRoot, cfg, { platform: "zcode", sessionId: sessId, skipEvent: true }),
+      getRepoContext(repoRoot, cfg, { platform: "zcode", sessionId: sessId, skipEvent: true, fullMemoryIds: true }),
       new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), 3500)),
     ]);
     const meta = gitMetadata(repoRoot);
@@ -94,6 +94,7 @@ async function main() {
       sessionId: sessId,
       repoId: ctxData.repo_id,
       event: "session_start",
+      memoryIds: deliveredMemoryIds(brief, ctxData.memories || []),
       latencyMs: Date.now() - t0,
       tokensSavedEst: (ctxData.memories?.length || 0) * 120 + (repoMap ? 400 : 0),
       detail: `${ctxData.memories?.length || 0} memories loaded`,

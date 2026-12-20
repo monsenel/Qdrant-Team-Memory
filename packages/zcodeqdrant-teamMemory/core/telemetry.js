@@ -74,6 +74,8 @@ export function recordEvent({
   latencyMs = 0,
   tokensSavedEst = 0,
   rawTokensEst,
+  graphFiles,
+  memoryIds,
   contextBytes,
   inputTokens,
   cachedTokens,
@@ -83,7 +85,13 @@ export function recordEvent({
   try {
     const tPath = getTelemetryPath();
     fs.mkdirSync(path.dirname(tPath), { recursive: true });
+    const memoryKeys = Array.isArray(memoryIds) && repoId
+      ? [...new Set(memoryIds.filter(Boolean).map(id =>
+        crypto.createHash("sha256").update(JSON.stringify([repoId,String(id)])).digest("hex")))]
+      : undefined;
     const rec = {
+      ...(memoryKeys ? {memoryKeys} : {}),
+      ...(Array.isArray(graphFiles) ? {graphFiles} : {}),
       id: crypto.randomUUID().slice(0, 12),
       ts: new Date().toISOString(),
       platform: String(platform || process.env.QDRANT_TM_PLATFORM || "unknown"),
@@ -333,7 +341,7 @@ function buildTimelineBuckets(events, numBuckets = 12) {
       ev.event === "rtk_compress"
     ) {
       b.guards += 1;
-    } else if (ev.event === "search_code" || ev.event === "auto_search_code" || ev.event === "code_hints" || ev.event === "get_symbol") {
+    } else if (ev.event === "search_code" || ev.event === "graph_search" || ev.event === "auto_search_code" || ev.event === "code_hints" || ev.event === "get_symbol") {
       b.searches += 1;
     } else if (
       ev.event.includes("memory") ||
@@ -348,7 +356,103 @@ function buildTimelineBuckets(events, numBuckets = 12) {
   return buckets;
 }
 
-export function readTelemetry({ sessionId = "", platform = "", limit = 300 } = {}) {
+export function memoryDelivered(ev) {
+  if (!ev || ev.ok === false) return false;
+  if (Array.isArray(ev.memoryKeys)) return ev.memoryKeys.length > 0 &&
+    ["search_memory","get_repo_context","session_start","memory_hints"].includes(ev.event);
+  const detail = String(ev.detail || "");
+  switch (ev.event) {
+    case "search_memory":
+      return /^[1-9]\d* hits?\b/.test(detail);
+    case "session_start":
+    case "get_repo_context":
+      return /^[1-9]\d* memor(?:y|ies)\b/.test(detail);
+    case "memory_hints":
+      return /\b[1-9]\d*\s+results?\b/.test(detail);
+    default:
+      return false;
+  }
+}
+
+function crossPlatformReuse(all, scoped) {
+  const order = ['codex','antigravity','opencode','zcode','dsh'];
+  const supported = new Set(order);
+  const platformsByMemory = Object.create(null);
+  for (const e of all) {
+    if (!supported.has(e.platform) || !memoryDelivered(e) || !Array.isArray(e.memoryKeys)) continue;
+    for (const k of e.memoryKeys) {
+      if (!platformsByMemory[k]) platformsByMemory[k] = new Set();
+      platformsByMemory[k].add(e.platform);
+    }
+  }
+  const seen = new Set(), groups = {};
+  for (const e of scoped) {
+    if (!supported.has(e.platform) || !memoryDelivered(e) || !Array.isArray(e.memoryKeys)) continue;
+    for (const k of e.memoryKeys) {
+      if (seen.has(k)) continue;
+      seen.add(k);
+      const platforms = platformsByMemory[k];
+      if (!platforms || platforms.size < 2) continue;
+      const key = order.filter(p => platforms.has(p)).join(',');
+      groups[key] = (groups[key] || 0) + 1;
+    }
+  }
+  const memoryPlatformGroups = Object.entries(groups).map(([k, count]) => ({
+    platforms: k.split(','), count
+  })).sort((a, b) => b.count - a.count);
+  const total = memoryPlatformGroups.reduce((s, g) => s + g.count, 0);
+  let trackableRecalls = 0, untrackableRecalls = 0;
+  for (const e of scoped) {
+    if (!memoryDelivered(e)) continue;
+    if (supported.has(e.platform) && e.memoryKeys?.length) trackableRecalls++;
+    else untrackableRecalls++;
+  }
+  const sharingPlatforms = order.filter(p => memoryPlatformGroups.some(g => g.platforms.includes(p)));
+  return { crossPlatformMemories: seen.size === 0 ? null : total, memoryPlatformGroups,
+    trackableRecalls, untrackableRecalls, sharingPlatforms };
+}
+
+export function usageCounts(scoped) {
+  let sharedMemoryUses = 0;
+  let graphSearches = 0, graphPrompts = 0, graphAttempts = 0;
+  const graphPlatforms = new Set();
+  const distinctFilesPerScope = new Map();
+
+  for (const ev of scoped) {
+    if (ev.event === "graph_guidance") graphPrompts++;
+    if (ev.event === "graph_search") graphAttempts++;
+    if (ev.ok === false) continue;
+
+    if (memoryDelivered(ev)) {
+      sharedMemoryUses++;
+    }
+
+    if (ev.event === "graph_search") {
+      const files = ev.graphFiles;
+      if (!Array.isArray(files) || !files.length) continue;
+      graphSearches++;
+      if (ev.platform) graphPlatforms.add(ev.platform);
+      const scopeKey = JSON.stringify([ev.platform, ev.sessionId, ev.repoId]);
+      let fileSet = distinctFilesPerScope.get(scopeKey);
+      if (!fileSet) {
+        fileSet = new Set();
+        distinctFilesPerScope.set(scopeKey, fileSet);
+      }
+      for (const f of files) {
+        if (f) fileSet.add(String(f));
+      }
+    }
+  }
+
+  let graphReadsSavedEst = 0;
+  for (const fileSet of distinctFilesPerScope.values()) {
+    graphReadsSavedEst += fileSet.size;
+  }
+
+  return { sharedMemoryUses, graphSearches, graphReadsSavedEst, graphAttempts, graphPrompts, graphPlatforms:[...graphPlatforms] };
+}
+
+export function readTelemetry({ sessionId = "", platform = "", limit = 300, latest = false } = {}) {
   const all = readAllEvents();
   // Large guards historically logged savings after subtracting the skeleton.
   // Restore gross avoided input before the shared context deduction.
@@ -395,6 +499,7 @@ export function readTelemetry({ sessionId = "", platform = "", limit = 300 } = {
       s.lastEventAt = ev.ts;
       if (ev.repoId) s.repoId = ev.repoId;
     }
+    if (memoryDelivered(ev) || (ev.event === "graph_search" && ev.ok && ev.graphFiles?.length)) s.hasUsage = true;
     s.eventCount += 1;
     s.tokensSavedEst += Number(ev.tokensSavedEst || 0);
     const meas = eventMeasuredTokens(ev);
@@ -414,7 +519,7 @@ export function readTelemetry({ sessionId = "", platform = "", limit = 300 } = {
     if (ev.event === "rtk_rewrite" || ev.event === "rtk_compress") s.rtkRewrites += 1;
     if (ev.event === "code_hints") s.hintsInjected += 1;
     if (ev.event === "save_memory" || ev.event === "search_memory") s.memoryOps += 1;
-    if (ev.event === "search_code" || ev.event === "get_symbol") s.searchOps += 1;
+    if (ev.event === "search_code" || ev.event === "graph_search" || ev.event === "get_symbol") s.searchOps += 1;
     if (ev.event === "index_repo" || ev.event === "index_file") s.indexOps += 1;
     if (ev.latencyMs > 0) {
       s._latSum += Number(ev.latencyMs);
@@ -447,6 +552,7 @@ export function readTelemetry({ sessionId = "", platform = "", limit = 300 } = {
       startedAt: s.startedAt,
       lastEventAt: s.lastEventAt,
       active: now - (Date.parse(s.lastEventAt) || 0) <= ACTIVE_WINDOW_MS,
+      hasUsage: !!s.hasUsage,
       eventCount: s.eventCount,
       tokensSavedEst: s.tokensSavedEst,
       ...computeNetTokenMetrics({ ...s, missingUsageSessions: s.inputTokens ? 0 : 1 }),
@@ -460,7 +566,10 @@ export function readTelemetry({ sessionId = "", platform = "", limit = 300 } = {
     }))
     .sort((a, b) => String(b.lastEventAt).localeCompare(String(a.lastEventAt)));
 
-  const filterKey = String(sessionId || "").trim();
+  // Ignore aggregate MCP and background buckets when choosing the latest conversation.
+  const latestSession = platform && sessions.find(s => s.platform === platform && s.sessionId &&
+    !["mcp","default","unknown","dsh-session","background"].includes(s.sessionId));
+  const filterKey = latest && platform ? latestSession?.key || "" : String(sessionId || "").trim();
   const scoped = all.filter(e => (!platform || (e.platform || "unknown") === platform) &&
     (!filterKey || e.sessionId === filterKey || (e.platform || "unknown") + ":" + (e.sessionId || "default") === filterKey));
 
@@ -470,13 +579,15 @@ export function readTelemetry({ sessionId = "", platform = "", limit = 300 } = {
     const group = groups.get(s.platform);
     group.gross += s.tokensSavedEst;
     group.bytes += s.contextBytes;
-    if (s.netTokensSavedEst !== 0) group.count++;
+    if (s.netTokensSavedEst !== 0 || s.hasUsage) group.count++;
   }
   const platforms = [...groups.values()].map(g => ({
     platform: g.platform, sessionCount: g.count, netTokensSavedEst: g.gross - Math.round(g.bytes / 4),
   })).filter(g => g.sessionCount || g.netTokensSavedEst).sort((a,b) => a.platform.localeCompare(b.platform));
 
   const summary = {
+    ...usageCounts(scoped),
+    ...crossPlatformReuse(all, scoped),
     totalEvents: scoped.length,
     tokensSavedEst: 0,
     rawTokensEst: 0,
@@ -566,10 +677,8 @@ export function readTelemetry({ sessionId = "", platform = "", limit = 300 } = {
         break;
       case "search_memory":
       case "get_repo_context":
-        summary.memoriesRecalled += 1;
-        break;
       case "session_start":
-        if (!/^0 memories\b/.test(ev.detail || "")) summary.memoriesRecalled += 1;
+        if (memoryDelivered(ev)) summary.memoriesRecalled += 1;
         break;
       case "index_repo":
       case "index_file":
@@ -688,10 +797,12 @@ export function readTelemetry({ sessionId = "", platform = "", limit = 300 } = {
     .sort((a, b) => b.count - a.count);
 
   const timeline = buildTimelineBuckets(scoped, 12);
-  const recentEvents = [...scoped].reverse().slice(0, Math.max(1, Math.min(Number(limit) || 300, 500)));
+  const recentEvents = [...scoped].reverse().slice(0, Math.max(1, Math.min(Number(limit) || 300, 500)))
+    .map(({memoryKeys, ...event}) => event);
 
   return {
     platforms,
+    latestSession: latestSession || null,
     sessions,
     currentSession,
     lifetime,

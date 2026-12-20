@@ -201,6 +201,12 @@ export function normalizeConfig(raw = {}) {
       Number.isFinite(handoffNudgeSteps) && handoffNudgeSteps >= 10 && handoffNudgeSteps <= 5000
         ? Math.trunc(handoffNudgeSteps)
         : DEFAULT_CONFIG.handoffNudgeSteps,
+    retrieval: {
+      deduplicate: raw.retrieval?.deduplicate !== false,
+      ...Object.fromEntries(["canonicalPaths", "generatedExclusions"].map(key => [
+        key, Array.isArray(raw.retrieval?.[key]) ? raw.retrieval[key].filter(v => typeof v === "string" && v.trim()) : [],
+      ])),
+    },
     opencodeRetrieval,
     rules,
     hooks,
@@ -253,6 +259,7 @@ export function saveConfig(partial = {}) {
   const merged = {
     ...current,
     ...partial,
+    retrieval: { ...current.retrieval, ...partial.retrieval },
     opencodeRetrieval: { ...current.opencodeRetrieval, ...partial.opencodeRetrieval },
     rules: nextRules,
     hooks: nextHooks,

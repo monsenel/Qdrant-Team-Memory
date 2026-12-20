@@ -1,3 +1,4 @@
+import { filterCheckoutHits } from "./checkout-hits.js";
 import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -208,32 +209,40 @@ export function gitMetadata(repoRoot) {
   return { is_git: true, branch, recent_commits: recentCommits };
 }
 
-function cachePathFor(repoId) {
-  const key = crypto.createHash("sha1").update(repoId, "utf8").digest("hex").slice(0, 16);
-  return path.join(getCacheDir(), `${key}.json`);
+export function computeCheckoutId(repoRoot, repoId = computeRepoId(repoRoot)) {
+  let canonical = repoRoot;
+  try { canonical = fs.realpathSync(repoRoot); } catch {}
+  const digest = crypto.createHash("sha256").update(repoId + "\x00" + canonical, "utf8").digest("hex");
+  return digest;
 }
 
-function loadRepoCache(repoId) {
-  const p = cachePathFor(repoId);
-  if (!fs.existsSync(p)) return { repo_id: repoId, files: {}, symbols: {}, repo_map: "" };
+function cachePathFor(repoId, repoRoot) {
+  return path.join(getCacheDir(), `checkout-v1-${computeCheckoutId(repoRoot, repoId)}.json`);
+}
+
+function loadRepoCache(repoId, repoRoot) {
+  const p = cachePathFor(repoId, repoRoot);
+  if (!fs.existsSync(p)) return { repo_id: repoId, checkout_id: computeCheckoutId(repoRoot, repoId), files: {}, symbols: {}, repo_map: "" };
   try {
     const parsed = JSON.parse(fs.readFileSync(p, "utf8"));
     return {
       repo_id: repoId,
+      checkout_id: parsed.checkout_id,
       files: parsed.files || {},
       symbols: parsed.symbols || {},
       repo_map: parsed.repo_map || "",
     };
   } catch {
-    return { repo_id: repoId, files: {}, symbols: {}, repo_map: "" };
+    return { repo_id: repoId, checkout_id: computeCheckoutId(repoRoot, repoId), files: {}, symbols: {}, repo_map: "" };
   }
 }
 
-function saveRepoCache(repoId, cache) {
-  const p = cachePathFor(repoId);
+function saveRepoCache(repoId, cache, repoRoot) {
+  const p = cachePathFor(repoId, repoRoot);
   fs.mkdirSync(path.dirname(p), { recursive: true });
+  const out = { ...cache, checkout_id: computeCheckoutId(repoRoot, repoId) };
   const tmp = path.join(path.dirname(p), `.${path.basename(p)}.${process.pid}.tmp`);
-  fs.writeFileSync(tmp, JSON.stringify(cache), "utf8");
+  fs.writeFileSync(tmp, JSON.stringify(out), "utf8");
   fs.renameSync(tmp, p);
 }
 
@@ -242,7 +251,7 @@ function listAllCachedFileCounts() {
   const out = {};
   if (!fs.existsSync(dir)) return out;
   for (const name of fs.readdirSync(dir)) {
-    if (!name.endsWith(".json")) continue;
+    if (!/^(?:checkout-v1-[a-f0-9]{64}|[a-f0-9]{16})\.json$/.test(name)) continue;
     try {
       const data = JSON.parse(fs.readFileSync(path.join(dir, name), "utf8"));
       if (data?.repo_id) {
@@ -274,7 +283,7 @@ function isIndexableTextFile(absPath, maxBytes = MAX_FILE_BYTES) {
   }
 }
 
-function listRepoFiles(repoRoot, maxBytes = MAX_FILE_BYTES) {
+export function listRepoFiles(repoRoot, maxBytes = MAX_FILE_BYTES) {
   if (!fs.existsSync(repoRoot)) return [];
   const trackedRaw = runGit(repoRoot, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"]);
   if (trackedRaw) {
@@ -372,8 +381,24 @@ function prepareFileChunks(repoId, rel, sha1, text) {
   return { symNames, ids, texts, payloads };
 }
 
-async function replaceCodePoints(cfg, repoId, filePaths, points) {
+async function replaceCodePoints(cfg, repoId, filePaths, points, repoRoot) {
   const replacementIds = new Set(points.map((point) => point.id));
+  const protectedKeys = new Set();
+  if (!filePaths.length) return;
+  const cacheDir = getCacheDir();
+  const current = path.basename(cachePathFor(repoId, repoRoot));
+  if (fs.existsSync(cacheDir)) {
+    for (const name of fs.readdirSync(cacheDir)) {
+      if (!/^checkout-v1-[a-f0-9]{64}\.json$/.test(name) || name === current) continue;
+      let data;
+      try { data = JSON.parse(fs.readFileSync(path.join(cacheDir, name), "utf8")); }
+      catch { continue; }
+      if (data.repo_id !== repoId) continue;
+      for (const fp of filePaths) {
+        if (data.files?.[fp]) protectedKeys.add(fp + "\x00" + data.files[fp]);
+      }
+    }
+  }
   const staleIds = [];
   const batchSize = 200;
   for (let i = 0; i < filePaths.length; i += batchSize) {
@@ -387,7 +412,11 @@ async function replaceCodePoints(cfg, repoId, filePaths, points) {
     do {
       const page = await scrollPoints(cfg, cfg.codeCollection, filter, batchSize, offset);
       for (const point of page.points) {
-        if (!replacementIds.has(String(point.id))) staleIds.push(point.id);
+        if (!replacementIds.has(String(point.id))) {
+          const p = point.payload || {};
+          if (protectedKeys.size && protectedKeys.has((p.file_path || "") + "\x00" + (p.file_sha1 || ""))) continue;
+          staleIds.push(point.id);
+        }
       }
       offset = page.nextOffset;
     } while (offset !== null);
@@ -442,6 +471,43 @@ export async function testQdrantConnection(qdrantUrl, qdrantApiKey = "") {
   };
 }
 
+// Shared content IDs require serialization across local checkouts of one repository.
+async function acquireIndexLock(repoId) {
+  fs.mkdirSync(getCacheDir(), { recursive: true });
+  const key = crypto.createHash("sha256").update(repoId).digest("hex");
+  const lockDir = path.join(getCacheDir(), key + ".index-lock");
+  const owner = path.join(lockDir, String(process.pid));
+  const deadline = Date.now() + 10_000;
+  while (true) {
+    try {
+      fs.mkdirSync(lockDir);
+      fs.writeFileSync(owner, "");
+      break;
+    } catch (err) {
+      if (err.code !== "EEXIST") throw err;
+      // Remove only the observed owner's marker. A competing writer may have won the lock.
+      let pid;
+      try { [pid] = fs.readdirSync(lockDir); } catch { /* released */ }
+      if (pid && /^\d+$/.test(pid)) {
+        try { process.kill(Number(pid), 0); } catch (e) {
+          if (e.code === "ESRCH") {
+            try {
+              fs.unlinkSync(path.join(lockDir, pid));
+              fs.rmdirSync(lockDir);
+            } catch { /* another waiter reclaimed it */ }
+          }
+        }
+      }
+      if (Date.now() >= deadline) throw new Error(`Index lock timeout for ${repoId}`);
+      await new Promise(r => setTimeout(r, 50 + Math.random() * 100));
+    }
+  }
+  return () => {
+    fs.unlinkSync(owner);
+    fs.rmdirSync(lockDir);
+  };
+}
+
 export async function indexRepo(repoPath, cfg = loadConfig(), meta = {}) {
   const t0 = Date.now();
   const repoRoot = resolveRepoRoot(repoPath);
@@ -451,9 +517,11 @@ export async function indexRepo(repoPath, cfg = loadConfig(), meta = {}) {
     return { repo_id: repoId, skipped: true, reason: policy.reason };
   }
 
+  let release;
   try {
+    release = await acquireIndexLock(repoId);
     await ensureCodeCollection(cfg);
-    const cache = loadRepoCache(repoId);
+    const cache = loadRepoCache(repoId, repoRoot);
     const prevHashes = { ...(cache.files || {}) };
     const prevSymbols = { ...(cache.symbols || {}) };
 
@@ -510,7 +578,7 @@ export async function indexRepo(repoPath, cfg = loadConfig(), meta = {}) {
     }
 
     const affectedPaths = [...deleted, ...changed.map((item) => item.rel)];
-    await replaceCodePoints(cfg, repoId, affectedPaths, allPoints);
+    await replaceCodePoints(cfg, repoId, affectedPaths, allPoints, repoRoot);
     const chunksUpserted = allPoints.length;
 
     const repoMap = buildRepoMap(repoId, currentHashes, currentSymbols);
@@ -519,7 +587,7 @@ export async function indexRepo(repoPath, cfg = loadConfig(), meta = {}) {
       files: currentHashes,
       symbols: currentSymbols,
       repo_map: repoMap,
-    });
+    }, repoRoot);
 
     if (!meta.skipEvent) {
       recordEvent({
@@ -552,6 +620,8 @@ export async function indexRepo(repoPath, cfg = loadConfig(), meta = {}) {
       });
     }
     return unavailable(err, { repo_id: repoId, indexed: 0 });
+  } finally {
+    release?.();
   }
 }
 
@@ -575,23 +645,20 @@ export async function indexFile(repoPath, filePath, cfg = loadConfig(), meta = {
     return { repo_id: repoId, file_path: filePath, skipped: true };
   }
 
+  let release;
   try {
+    release = await acquireIndexLock(repoId);
     await ensureCodeCollection(cfg);
-    const cache = loadRepoCache(repoId);
+    const cache = loadRepoCache(repoId, repoRoot);
     const files = { ...(cache.files || {}) };
     const symbols = { ...(cache.symbols || {}) };
 
     if (!fs.existsSync(abs) || !isIndexableTextFile(abs)) {
-      await deleteByFilter(cfg, cfg.codeCollection, {
-        must: [
-          { key: "repo_id", match: { value: repoId } },
-          { key: "file_path", match: { value: rel } },
-        ],
-      });
+      await replaceCodePoints(cfg, repoId, [rel], [], repoRoot);
       delete files[rel];
       delete symbols[rel];
       const repoMap = buildRepoMap(repoId, files, symbols);
-      saveRepoCache(repoId, { repo_id: repoId, files, symbols, repo_map: repoMap });
+      saveRepoCache(repoId, { repo_id: repoId, files, symbols, repo_map: repoMap }, repoRoot);
       return { repo_id: repoId, file_path: rel, deleted: true, chunks_upserted: 0 };
     }
 
@@ -612,12 +679,12 @@ export async function indexFile(repoPath, filePath, cfg = loadConfig(), meta = {
       }));
     }
 
-    await replaceCodePoints(cfg, repoId, [rel], points);
+    await replaceCodePoints(cfg, repoId, [rel], points, repoRoot);
 
     files[rel] = sha1;
     symbols[rel] = prep.symNames;
     const repoMap = buildRepoMap(repoId, files, symbols);
-    saveRepoCache(repoId, { repo_id: repoId, files, symbols, repo_map: repoMap });
+    saveRepoCache(repoId, { repo_id: repoId, files, symbols, repo_map: repoMap }, repoRoot);
     recordEvent({
       ...meta,
       repoId,
@@ -637,6 +704,8 @@ export async function indexFile(repoPath, filePath, cfg = loadConfig(), meta = {
       ok: false,
     });
     return unavailable(err, { repo_id: repoId, file_path: rel });
+  } finally {
+    release?.();
   }
 }
 
@@ -683,7 +752,7 @@ export async function searchCode(repoPath, query, topK = 5, cfg = loadConfig(), 
   const repoRoot = resolveRepoRoot(repoPath);
   const repoId = computeRepoId(repoRoot);
   const limit = Math.max(1, Math.min(Number(topK) || 5, 15));
-  const candidateLimit = Math.min(30, limit * 3);
+  const candidateLimit = Math.min(100, Math.max(30, limit * 6));
   try {
     if (!meta.queryVector) await ensureCodeCollection(cfg);
     const vec = meta.queryVector ?? (await embedBatch([query], cfg))[0];
@@ -695,7 +764,7 @@ export async function searchCode(repoPath, query, topK = 5, cfg = loadConfig(), 
       candidateLimit
     );
     const queryTokens = extractSearchTokens(query);
-    const results = hits
+    const results = filterCheckoutHits(repoRoot, hits, query, cfg)
       .map((h) => {
         const p = h.payload || {};
         const denseScore = Number(h.score || 0);
@@ -964,6 +1033,7 @@ export async function searchMemory(
       ...meta,
       repoId,
       event: "search_memory",
+      memoryIds: results.map(r => r.id),
       latencyMs: Date.now() - t0,
       tokensSavedEst: meta.platform === "codex" ? 0 : results.length * 150,
       detail: `${results.length} hits for "${String(query || "").slice(0, 60)}"`,
@@ -1174,12 +1244,22 @@ export async function purgeRepo({ repoId = "", repoPath = "", keepMemories = fal
   } catch {
     // collection might not exist
   }
-  const cpath = cachePathFor(rid);
   let removedCache = false;
-  if (fs.existsSync(cpath)) {
-    fs.unlinkSync(cpath);
-    removedCache = true;
-  }
+  try {
+    const cacheDir = getCacheDir();
+    if (fs.existsSync(cacheDir)) {
+      for (const name of fs.readdirSync(cacheDir)) {
+        if (!/^(?:checkout-v1-[a-f0-9]{64}|[a-f0-9]{16})\.json$/.test(name)) continue;
+        try {
+          const data = JSON.parse(fs.readFileSync(path.join(cacheDir, name), "utf8"));
+          if (data?.repo_id === rid) {
+            fs.unlinkSync(path.join(cacheDir, name));
+            removedCache = true;
+          }
+        } catch {}
+      }
+    }
+  } catch {}
   if (!keepMemories) {
     try {
       await deleteByFilter(cfg, cfg.memoryCollection, {
@@ -1200,11 +1280,12 @@ export async function purgeRepo({ repoId = "", repoPath = "", keepMemories = fal
 export function queueBackgroundIndex(repoPath, cfg = loadConfig(), meta = {}) {
   const repoRoot = resolveRepoRoot(repoPath);
   const repoId = computeRepoId(repoRoot);
-  if (bgIndexQueued.has(repoId)) return false;
+  const checkoutId = computeCheckoutId(repoRoot, repoId);
+  if (bgIndexQueued.has(checkoutId)) return false;
   if (!isPathAllowed(repoRoot).allowed) return false;
-  bgIndexQueued.add(repoId);
+  bgIndexQueued.add(checkoutId);
   void indexRepo(repoRoot, cfg, { ...meta, skipEvent: true }).catch(() => {
-    bgIndexQueued.delete(repoId);
+    bgIndexQueued.delete(checkoutId);
   });
   return true;
 }
@@ -1213,7 +1294,7 @@ export async function getRepoContext(repoPath, cfg = loadConfig(), meta = {}) {
   const t0 = Date.now();
   const repoRoot = resolveRepoRoot(repoPath);
   const repoId = computeRepoId(repoRoot);
-  const cache = loadRepoCache(repoId);
+  const cache = loadRepoCache(repoId, repoRoot);
   const gitMeta = gitMetadata(repoRoot);
   const allowed = isPathAllowed(repoRoot).allowed;
   let memories = [];
@@ -1229,7 +1310,7 @@ export async function getRepoContext(repoPath, cfg = loadConfig(), meta = {}) {
     const maxLen = m.kind === "handoff" ? 900 : 320;
     const content = cleanContent.length > maxLen ? `${cleanContent.slice(0, maxLen - 3)}...` : cleanContent;
     return {
-      id: String(m.id || "").slice(0, 12),
+      id: meta.fullMemoryIds ? String(m.id || "") : String(m.id || "").slice(0, 12),
       kind: m.kind,
       branch: m.branch || "",
       content,
@@ -1274,6 +1355,7 @@ export async function getRepoContext(repoPath, cfg = loadConfig(), meta = {}) {
       ...meta,
       repoId,
       event: "get_repo_context",
+      memoryIds: memories.map(m => m.id),
       latencyMs: Date.now() - t0,
       tokensSavedEst: meta.platform === "codex" ? 0 : compactMemories.length * 120 + (cache.repo_map ? 400 : 0),
       detail: `${compactMemories.length} memories`,
@@ -1283,7 +1365,7 @@ export async function getRepoContext(repoPath, cfg = loadConfig(), meta = {}) {
   return out;
 }
 
-export function formatSessionBrief(repoId, meta, memories, repoMap, indexingQueued = false, maxChars = MAX_BRIEF_CHARS) {
+export function formatSessionBrief(repoId, meta, memories, repoMap, indexingQueued = false, maxChars = MAX_BRIEF_CHARS, graphReady = false) {
   const budget = Math.max(200, Number(maxChars || MAX_BRIEF_CHARS));
   const compact = budget <= 500;
   const lines = [`[team-memory] repo=${repoId}`];
@@ -1310,6 +1392,9 @@ export function formatSessionBrief(repoId, meta, memories, repoMap, indexingQueu
         lines.push(`Recent commits: ${meta.recent_commits.slice(0, 4).join(" | ")}`);
       }
     }
+  }
+  if (graphReady) {
+    lines.push(compact ? "Graph: ready (JS/TS)" : "Graph: ready (JS/TS) — call explore_code before grep/read");
   }
   if (Array.isArray(memories) && memories.length) {
     lines.push("Active memories:");
@@ -1356,6 +1441,20 @@ export function formatSessionBrief(repoId, meta, memories, repoMap, indexingQueu
   return lines.join("\n").slice(0, budget);
 }
 
+// IDs in the rendered brief are abbreviated. Match by position so truncating
+// a brief cannot credit a later memory whose ID has the same prefix.
+export function deliveredMemoryIds(text, memories) {
+  const section = text.split("\nActive memories:\n")[1] || "";
+  const lines = section.split("\n");
+  const ids = [];
+  for (const [i, memory] of memories.entries()) {
+    const prefix = `- [${memory.kind}] (${String(memory.id).slice(0,8)}) `;
+    if (!lines[i]?.startsWith(prefix) || !lines[i].slice(prefix.length).trim()) break;
+    ids.push(memory.id);
+  }
+  return ids;
+}
+
 export async function buildCompactBrief(repoPath, cfg = loadConfig(), meta = {}) {
   const t0 = Date.now();
   const repoRoot = resolveRepoRoot(repoPath);
@@ -1364,7 +1463,7 @@ export async function buildCompactBrief(repoPath, cfg = loadConfig(), meta = {})
     return { repoId, text: "", indexingQueued: false };
   }
   const gitMeta = gitMetadata(repoRoot);
-  const cache = loadRepoCache(repoId);
+  const cache = loadRepoCache(repoId, repoRoot);
   let memories = [];
   try {
     memories = await recentMemories(repoId, 3, cfg, true);
@@ -1375,20 +1474,20 @@ export async function buildCompactBrief(repoPath, cfg = loadConfig(), meta = {})
   if (!cache.repo_map && meta.autoIndex !== false) {
     indexingQueued = queueBackgroundIndex(repoRoot, cfg, meta);
   }
-  const text = formatSessionBrief(repoId, gitMeta, memories, cache.repo_map || "", indexingQueued, COMPACT_BRIEF_CHARS);
-  if (!meta.skipEvent && text) {
-    recordEvent({
-      ...meta,
-      repoId,
-      event: "session_start",
-      latencyMs: Date.now() - t0,
-      tokensSavedEst: 0,
-      contextBytes: Buffer.byteLength(text, "utf8"),
-      detail: `${memories.length} memories (${text.length}ch)`,
-      ok: true,
-    });
-  }
-  return { repoId, text, indexingQueued };
+  const graphReady = fs.existsSync(path.join(getCacheDir(), "graph-runtime", "node_modules/typescript/lib/typescript.js"));
+  const text = formatSessionBrief(repoId, gitMeta, memories, cache.repo_map || "", indexingQueued, COMPACT_BRIEF_CHARS, graphReady);
+  const memoryIds = deliveredMemoryIds(text, memories);
+  const brief = { repoId, text, indexingQueued, memoryIds, latencyMs: Date.now() - t0 };
+  if (!meta.skipEvent) recordDeliveredBrief(brief, meta);
+  return brief;
+}
+
+// Call only after the host accepts a brief, never inside a timed-out retrieval.
+export function recordDeliveredBrief({repoId, text, memoryIds, latencyMs}, meta) {
+  if (!text?.trim()) return;
+  recordEvent({ ...meta, repoId, event: "session_start", memoryIds, latencyMs,
+    tokensSavedEst: 0, contextBytes: Buffer.byteLength(text, "utf8"),
+    detail: `${memoryIds.length} memories (${text.length}ch)`, ok: true });
 }
 
 export async function buildDeduplicatedHints(repoPath, promptText, recentPointers = [], cfg = loadConfig(), meta = {}) {

@@ -11,7 +11,7 @@ import {
   touchActiveSession,
 } from "../core/config.js";
 import {
-  buildCompactBrief,
+  buildCompactBrief, recordDeliveredBrief,
   resolveRepoRoot,
 } from "../core/store.js";
 
@@ -78,11 +78,12 @@ async function main() {
       buildCompactBrief(repoRoot, cfg, {
         platform: "antigravity",
         sessionId: convId,
-        autoIndex: false,
+        autoIndex: false, skipEvent: true,
       }),
       new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), 3500)),
     ]);
     brief = res?.text || "";
+    if (brief.trim()) recordDeliveredBrief(res, {platform:"antigravity", sessionId:convId});
   } catch {
     failOpen();
   }

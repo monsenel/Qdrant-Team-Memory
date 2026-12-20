@@ -11,7 +11,7 @@ import { deleteCollection } from "../packages/shared-core/qdrant.js";
 import { indexRepo, saveMemory } from "../packages/shared-core/store.js";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
-const [baseline = "a079f43", model] = process.argv.slice(2);
+const [baseline = "ccedd22ad0cac9c634efaf461c453010965d17c7", model] = process.argv.slice(2);
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "tm-oc-bench-"));
 const repo = path.join(tmp, "shop");
 const plugin = "packages/opencodeqdrant-teamMemory";
@@ -73,22 +73,34 @@ try {
   const runs = [];
   for (const [variant, base] of [["baseline", tmp], ["candidate", root]]) {
     const { default: oc } = await import(pathToFileURL(path.join(base, plugin, "plugin", "opencodeqdrant-teamMemory.js")));
-    const hooks = await oc.server({ directory: repo });
-    const messages = [{ role: "system", content: "Answer from project context. Use grep if needed. Say unknown if the answer is missing." }];
-    for (const [prompt, expected] of tasks) {
-      const output = { parts: [{ type: "text", text: prompt }] };
-      const start = performance.now();
-      await hooks["chat.message"]({ sessionID: id + variant }, output);
-      const ms = Math.round(performance.now() - start);
-      const additions = output.parts.slice(1).map(p => p.text).join("\n");
-      messages.push({ role: "user", content: prompt + "\n" + additions });
-      const result = { variant, ms, bytes: Buffer.byteLength(additions), available: messages.some(m => m.role === "user" && expected.test(m.content)) };
-      if (model) Object.assign(result, await answer(messages, expected));
-      runs.push(result);
-      console.log(JSON.stringify(result));
+    for (const hook of ["chat.message", "session.context"]) {
+      const sessionID = id + variant + hook;
+      const hooks = hook === "chat.message" ? await oc.server({ directory: repo }) : null;
+      const registeredHooks = {};
+      const ctx = {
+        location: { directory: repo },
+        tool: { hook: async () => {} },
+        session: { hook: async (name, fn) => { registeredHooks[name] = fn; } },
+      };
+      if (hook === "session.context") await oc.setup(ctx);
+      if (hook === "session.context" && !registeredHooks.context) throw new Error("session.hook('context') was not registered");
+      const messages = [{ role: "system", content: "Answer from project context. Use grep if needed. Say unknown if the answer is missing." }];
+      for (const [prompt, expected] of tasks) {
+        const output = { parts: [{ type: "text", text: prompt }] };
+        const start = performance.now();
+        if (hooks) await hooks["chat.message"]({ sessionID }, output);
+        else await registeredHooks.context({ sessionID, messages: [{ role: "user", parts: output.parts }] });
+        const ms = Math.round(performance.now() - start);
+        const additions = output.parts.slice(1).map(p => p.text).join("\n");
+        messages.push({ role: "user", content: prompt + "\n" + additions });
+        const result = { variant, hook, ms, bytes: Buffer.byteLength(additions), available: messages.some(m => m.role === "user" && expected.test(m.content)) };
+        if (model) Object.assign(result, await answer(messages, expected));
+        runs.push(result);
+        console.log(JSON.stringify(result));
+      }
     }
   }
-  if (!runs.slice(tasks.length).every(r => r.available)) process.exitCode = 1;
+  if (!runs.filter(r => r.variant === "candidate").every(r => r.available)) process.exitCode = 1;
 } finally {
   await Promise.allSettled([cfg.memoryCollection, cfg.codeCollection].map(name => deleteCollection(cfg, name)));
   fs.rmSync(tmp, { recursive: true, force: true });

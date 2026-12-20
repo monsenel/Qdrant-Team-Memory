@@ -15,7 +15,7 @@ import { indexRepo, saveMemory } from "../packages/shared-core/store.js";
 const run = promisify(execFile);
 const root = fileURLToPath(new URL("..", import.meta.url));
 const plugin = "packages/codexqdrant-teamMemory";
-const [baseline = "837b3cd", model = "gpt-6.2-sol", effort = "medium"] = process.argv.slice(2);
+const [baseline = "ccedd22ad0cac9c634efaf461c453010965d17c7", model = "gpt-6.2-sol", effort = "medium"] = process.argv.slice(2);
 const auth = path.join(process.env.CODEX_HOME || path.join(os.homedir(), ".codex"), "auth.json");
 assert.ok(fs.existsSync(auth), "The benchmark needs existing file-backed Codex auth.");
 

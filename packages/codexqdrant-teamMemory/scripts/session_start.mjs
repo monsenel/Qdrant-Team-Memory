@@ -89,6 +89,7 @@ async function main() {
     sessionId: sessId,
     repoId,
     event: "session_start",
+    memoryIds: memories.map(m => m.id),
     latencyMs: Date.now() - t0,
     contextBytes: Buffer.byteLength(brief, "utf8"),
     detail: `${memories.length} memories loaded`,
