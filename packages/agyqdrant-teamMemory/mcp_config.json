@@ -2,7 +2,8 @@
   "mcpServers": {
     "qdrant": {
       "command": "./bin/mcp-server.sh",
-      "args": []
+      "args": [],
+      "tools": { "explore_code": { "eager": true } }
     }
   }
 }

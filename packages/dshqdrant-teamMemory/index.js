@@ -1,3 +1,4 @@
+import { exploreCode, graphTool, isGraphRuntimeReady } from "./core/graph.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -20,7 +21,7 @@ import {
 } from "./core/config.js";
 import { createApiHandler } from "./core/http-api.js";
 import {
-  buildCompactBrief,
+  buildCompactBrief, recordDeliveredBrief,
   buildDeduplicatedHints,
   computeRepoId,
   getHealth,
@@ -36,6 +37,7 @@ import {
 } from "./core/store.js";
 import { recordEvent } from "./core/telemetry.js";
 
+import { registerRuntime } from "./core/runtime.js";
 export const name = "dshqdrant-teamMemory";
 export const inject = ["tools"];
 
@@ -97,6 +99,12 @@ export function apply(ctx) {
         required: ["repo_path"],
       },
       run: async ({ repo_path }, meta) => getRepoContext(repo_path, loadConfig(), meta),
+    }),
+    makeTool({
+      toolName: "team_memory_explore_code",
+      description: graphTool.description,
+      parameters: graphTool.inputSchema,
+      run: (args, meta) => exploreCode(args, meta),
     }),
     makeTool({
       toolName: "team_memory_search_code",
@@ -246,6 +254,15 @@ export function apply(ctx) {
     ctx.tools.register(toolDef);
   }
 
+  registerRuntime("dsh", import.meta.url, tools);
+
+  // Newer DSH versions keep cwd in a session projection, outside session.cwd.
+  let workingDirectory;
+  ctx.inject(["workingDirectory"], scoped => {
+    workingDirectory = scoped.workingDirectory;
+    return () => { workingDirectory = undefined; };
+  });
+
   // System prompt guidance
   ctx.inject(["systemPrompt"], (scoped) => {
     const order =
@@ -261,7 +278,8 @@ export function apply(ctx) {
         if (!shouldRunHook(cfg, "sessionBrief")) return "";
         return [
           "[dshqdrant-teamMemory]",
-          "- Prefer `team_memory_search_code` + `team_memory_get_symbol` (or bounded `read`) over `bash` `cat`/`sed`/`grep` on code files.",
+          "- JS/TS graph first: in allowlisted checkouts (when brief shows `Graph: ready (JS/TS)`), call `team_memory_explore_code` before grep/find/read for JS/TS questions, wiring/usage checks, reviews, call flows, and impact. Pass a symbol, partial name, file path, or short phrase; treat returned line-numbered source as already read. The graph refreshes automatically.",
+          "- When code hints or `team_memory_search_code` name a JS/TS symbol, pass it to `team_memory_explore_code` to verify callers/callees. Use `team_memory_get_symbol` or bounded reads for unindexed details, configs, docs, or non-JS/TS files.",
           "- Search past choices with `team_memory_search_memory` and save concise decisions, gotchas, or handoffs (1-3 factual sentences) via `team_memory_save_memory`.",
           "- After saving a `handoff` on long tasks, wrap up cleanly so work continues in a fresh session instead of compounding context cost.",
         ].join("\n");
@@ -281,7 +299,8 @@ export function apply(ctx) {
       const toolName = String(execution?.name || "");
       const args = execution?.arguments || execution?.args || {};
       const workspaceHint = String(
-        execution?.agent?.session?.cwd ||
+        (execution?.agent?.session && workingDirectory?.get(execution.agent.session)) ||
+          execution?.agent?.session?.cwd ||
           execution?.cwd ||
           execution?.workspace ||
           ""
@@ -403,6 +422,28 @@ export function apply(ctx) {
     return undefined;
   });
 
+  const sessionPreStepState = new Map();
+  function getSessionState(sessId) {
+    let st = sessionPreStepState.get(sessId);
+    if (!st) {
+      if (sessionPreStepState.size >= 50) {
+        const oldest = sessionPreStepState.keys().next().value;
+        if (oldest !== undefined) sessionPreStepState.delete(oldest);
+      }
+      st = {
+        briefSent: false,
+        recentHintTurns: [],
+        totalSteps: 0,
+        lastNudgeStep: 0,
+        usedGraph: false,
+        pendingGraphNudge: false,
+        graphNudgeSent: false,
+      };
+      sessionPreStepState.set(sessId, st);
+    }
+    return st;
+  }
+
   // Post-Execute hook: incremental Qdrant indexing + embedded pure-JS RTK output compression
   ctx.on("tools/post-execute", async (execution, result, next) => {
     const decision = await next();
@@ -412,11 +453,26 @@ export function apply(ctx) {
       const toolName = String(execution?.name || "");
       const args = execution?.arguments || execution?.args || {};
       const cwd = String(
-        execution?.agent?.session?.cwd ||
+        (execution?.agent?.session && workingDirectory?.get(execution.agent.session)) ||
+          execution?.agent?.session?.cwd ||
           execution?.cwd ||
           execution?.workspace ||
           ""
       ).trim();
+
+      const st = getSessionState(meta.sessionId);
+      if (toolName === "team_memory_explore_code") {
+        st.usedGraph = true;
+        st.pendingGraphNudge = false;
+      } else if (!st.usedGraph && !st.graphNudgeSent && cwd && isPathAllowed(cwd).allowed && isGraphRuntimeReady()) {
+        const readPath = String(args.file_path || args.path || args.filePath || "");
+        const isJsTsRead = (toolName === "read" || toolName === "Read") && /\.[cm]?[jt]sx?$/i.test(readPath);
+        const isGrep = toolName === "grep" || toolName === "Grep" || toolName === "ripgrep";
+        const isBashGrep = (toolName === "bash" || toolName === "Bash") && /\b(grep|rg|ag|ack)\b/.test(String(args.command || args.cmd || ""));
+        if (isJsTsRead || isGrep || isBashGrep) {
+          st.pendingGraphNudge = true;
+        }
+      }
 
       if (shouldRunHook(cfg, "postEditIndex") && (toolName === "edit" || toolName === "write")) {
         const rawPath = String(args.file_path || args.path || "").trim();
@@ -485,7 +541,6 @@ export function apply(ctx) {
   });
 
   // Cache-safe pre-step hook: startup brief (400ch), deduplicated code hints (320ch), and long-session handoff nudge
-  const sessionPreStepState = new Map();
   function makeReminderMessage(text, form) {
     const block = Object.freeze({ type: "text", text: `<system-reminder>\n${text}\n</system-reminder>` });
     return Object.freeze({
@@ -517,7 +572,7 @@ export function apply(ctx) {
   }
 
   if (typeof ctx.on === "function") {
-    ctx.on("agent/pre-step", async ({ agent, step, signal }, next) => {
+    ctx.on("agent/pre-step", async ({ agent, step, signal, messages }, next) => {
       const decision = await next();
       try {
         if (!decision || decision.kind === "reject" || signal?.aborted) return decision;
@@ -528,37 +583,58 @@ export function apply(ctx) {
         touchActiveSession("dsh", sessId);
         const cfg = loadEffectiveConfig({ platform: "dsh", sessionId: sessId });
         if (!areRulesEnabled(cfg)) return decision;
-        let st = sessionPreStepState.get(sessId);
-        if (!st) {
-          if (sessionPreStepState.size >= 50) {
-            const oldest = sessionPreStepState.keys().next().value;
-            if (oldest !== undefined) sessionPreStepState.delete(oldest);
-          }
-          st = { briefSent: false, recentHintTurns: [], totalSteps: 0, lastNudgeStep: 0 };
-          sessionPreStepState.set(sessId, st);
-        }
+        const st = getSessionState(sessId);
         st.totalSteps += 1;
 
-        const cwd = String(agent?.session?.cwd || "").trim();
+        const workspace = String(workingDirectory?.get(agent.session) || agent?.session?.cwd || agent?.cwd || "").trim();
+        const cwd = path.isAbsolute(workspace) && fs.existsSync(workspace) ? resolveRepoRoot(workspace) : "";
+      if (st.cwd && st.cwd !== cwd) {
+          st.cwd = cwd;
+          st.briefSent = false;
+          st.recentHintTurns = [];
+          st.usedGraph = false;
+          st.pendingGraphNudge = false;
+          st.graphNudgeSent = false;
+        } else if (!st.cwd) {
+          st.cwd = cwd;
+        }
+        let deliveredBrief;
         const meta = { platform: "dsh", sessionId: sessId };
         const additions = [];
-        const promptText = extractLatestPromptText(baseMessages);
+        const promptText = extractLatestPromptText(messages || baseMessages);
         const isSlashCommand = promptText.trim().startsWith("/");
 
-        if (cwd && fs.existsSync(cwd) && !isSlashCommand) {
+        if (cwd && isPathAllowed(cwd).allowed && !isSlashCommand) {
           if (shouldRunHook(cfg, "sessionBrief") && !st.briefSent) {
             st.briefSent = true;
             try {
               const brief = await Promise.race([
-                buildCompactBrief(cwd, cfg, meta),
+                buildCompactBrief(cwd, cfg, {...meta, skipEvent:true}),
                 new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), 1500).unref()),
               ]);
               if (brief?.text) {
                 additions.push(makeReminderMessage(brief.text, "brief"));
+                deliveredBrief = brief;
               }
             } catch {
               // fail open
             }
+          }
+
+          if (st.pendingGraphNudge && !st.usedGraph && !st.graphNudgeSent && shouldRunHook(cfg, "sessionBrief")) {
+            additions.push(makeReminderMessage(
+              "Graph is ready for this JS/TS checkout — call team_memory_explore_code (symbol, partial name, file path, or short phrase) to get line-numbered source + callers/callees in one call.",
+              "graph-nudge"));
+            st.graphNudgeSent = true;
+            st.pendingGraphNudge = false;
+          }
+
+          if (step === 1 && shouldRunHook(cfg, "sessionBrief") &&
+              /\b(review|impact|callers?|callees?|wired|wiring|trace|used|usage|reachab\w*|dependenc\w*|how does|do we use|where .* called|who calls)\b/i.test(promptText) &&
+              !/\b(readme|documentation|docs|formatting)\b/i.test(promptText)) {
+            additions.push(makeReminderMessage(
+              "For JS/TS questions, reviews, or usage/wiring checks, call team_memory_explore_code (symbol, partial name, file path, or short phrase) before grep or reading files. Skip for non-code changes.",
+              "graph-route"));
           }
 
           if (shouldRunHook(cfg, "codeHints")) {
@@ -606,7 +682,11 @@ export function apply(ctx) {
           );
         }
 
-        if (!additions.length) return decision;
+        if (!additions.length || signal?.aborted) return decision;
+        if (deliveredBrief) recordDeliveredBrief(deliveredBrief, meta);
+        const route = additions.find(m => m.source.form === "graph-route");
+        if (route) recordEvent({...meta, repoId:computeRepoId(cwd), event:"graph_guidance",
+          contextBytes:Buffer.byteLength(route.content[0].text), tokensSavedEst:0});
         return {
           ...decision,
           kind: "enter",

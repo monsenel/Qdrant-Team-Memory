@@ -1,3 +1,5 @@
+import { runtimeStatus } from "./runtime.js";
+import { graphQuery } from "./graph.js";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
@@ -256,6 +258,10 @@ export function createApiHandler(options = {}) {
         ]);
         const policy = readPolicyState();
         const telemetry = readTelemetry({ platform: locked || "", limit: 50 });
+        if (locked) {
+          delete telemetry.summary.memoryPlatformGroups;
+          delete telemetry.summary.sharingPlatforms;
+        }
         const telemetrySessions = locked
           ? (telemetry.sessions || []).filter((s) => s.platform === locked)
           : (telemetry.sessions || []);
@@ -275,6 +281,7 @@ export function createApiHandler(options = {}) {
           config: maskConfigForClient(viewCfg),
           ...(platformConfigs ? { platformConfigs } : {}),
           health,
+          runtimes: Object.fromEntries((locked ? [locked] : HARNESS_PLATFORMS).map(p => [p,runtimeStatus(p)])),
           repos,
           policy,
           sessionOverrides,
@@ -384,8 +391,10 @@ export function createApiHandler(options = {}) {
           }
         }
         const lim = parsePositiveIntParam(parsed.searchParams.get("limit"), 300, 500);
-        const tel = readTelemetry({ sessionId: sid, platform: locked || reqPlat, limit: lim });
+        const tel = readTelemetry({ sessionId: sid, platform: locked || reqPlat, limit: lim, latest: parsed.searchParams.get("latest") === "1" });
         if (locked) {
+          delete tel.summary.memoryPlatformGroups;
+          delete tel.summary.sharingPlatforms;
           tel.sessions = (tel.sessions || []).filter((s) => s.platform === locked);
           tel.platforms = (tel.platforms || []).filter((p) => p.platform === locked);
         }
@@ -479,6 +488,12 @@ export function createApiHandler(options = {}) {
         const body = await readJsonBody(req);
         const check = isPathAllowed(body.path);
         return sendJson(res, 200, { path: body.path, ...check });
+      }
+
+      if (routePath === "/graph" && method === "POST" && serveHtmlAtRoot) {
+        const body = await readJsonBody(req);
+        try { return sendJson(res, 200, await graphQuery(body, true)); }
+        catch (e) { return sendJson(res, 400, { error: e.message }); }
       }
 
       if (routePath === "/repos/index" && method === "POST") {

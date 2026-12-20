@@ -82,3 +82,5 @@ echo "  2. Open the local Config Web UI at http://127.0.0.1:8769 (starts automat
 echo "       node \"$TARGET_DIR/bin/config-ui.mjs\""
 echo "     ) to set your Qdrant URL and allowlisted workspace folders."
 echo ""
+
+node "$TARGET_DIR/core/runtime.js" antigravity

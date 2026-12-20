@@ -1,8 +1,11 @@
 # Team Memory guidance for Codex
 
 1. **Use injected context & symbol search first:** Read the `SessionStart` brief and `UserPromptSubmit` code hints before opening full files.
+   - **JS/TS graph first:** In allowlisted JS/TS checkouts (when the brief shows `Graph: ready (JS/TS)`), reach for `explore_code` **before** grep, find, or reading source files for **code questions, wiring/usage checks, call flows, reviews, and blast radius**.
+   - Pass a symbol name, partial name, file path, or short phrase as `query`; `explore_code` returns line-numbered source for the top match plus callers, callees, and impact—treat returned source as already read. Fall back to `search_code` for semantic lookup, and grep/read only for configs, docs, or non-JS/TS files. The graph refreshes automatically.
 2. **MCP tools (`codexqdrant_teammemory`):**
    - `get_repo_context` — `{"repo_path": "..."}` (repo map + recent memories)
+   - `explore_code` — `{"repo_path": "...", "query": "symbol, partial name, file path, or phrase", "file_path": "src/file.ts"}` (optional relative file path and declaration `line` resolve ambiguity).
    - `search_code` — `{"repo_path": "...", "query": "...", "top_k": 5}` (AST symbol search)
    - `get_symbol` — `{"repo_path": "...", "file_path": "<rel>", "symbol_name": "..."}` (symbol outline or numbered slice)
    - `index_repo` — `{"repo_path": "..."}`

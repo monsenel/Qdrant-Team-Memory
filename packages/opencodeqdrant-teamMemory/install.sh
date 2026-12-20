@@ -32,9 +32,10 @@ export { default } from "${TARGET_DIR}/plugin/opencodeqdrant-teamMemory.js";
 EOF
 
 # 2. Install skills
-rm -rf "$SKILLS_DIR/qdrant-team-memory-handoff" "$SKILLS_DIR/qdrant-team-memory-configure"
+rm -rf "$SKILLS_DIR/qdrant-team-memory-handoff" "$SKILLS_DIR/qdrant-team-memory-configure" "$SKILLS_DIR/qdrant-team-memory-explore"
 cp -a "$TARGET_DIR/skills/handoff" "$SKILLS_DIR/qdrant-team-memory-handoff"
 cp -a "$TARGET_DIR/skills/configure" "$SKILLS_DIR/qdrant-team-memory-configure"
+cp -a "$TARGET_DIR/skills/explore" "$SKILLS_DIR/qdrant-team-memory-explore"
 
 # 3. Back up opencode.json and register local MCP server (OpenCode flat mcp.<name> format)
 node -e '
@@ -117,3 +118,5 @@ echo "Next steps:"
 echo "  1. Restart OpenCode Desktop / CLI so it loads the MCP server and plugin hooks."
 echo "  2. Open the Live Dashboard at http://127.0.0.1:8769 to manage Qdrant & allowlist folders."
 echo ""
+
+node "$TARGET_DIR/core/runtime.js" opencode

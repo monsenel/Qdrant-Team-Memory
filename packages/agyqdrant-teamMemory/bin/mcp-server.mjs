@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { exploreCode, graphTool } from "../core/graph.js";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -30,6 +31,7 @@ const TOOLS = [
       required: ["repo_path"],
     },
   },
+  graphTool,
   {
     name: "search_code",
     description: "Semantic AST symbol search in Qdrant returning matching functions/classes and line ranges.",
@@ -107,6 +109,9 @@ const TOOLS = [
 
 let framing = "ndjson";
 
+import { registerRuntime } from "../core/runtime.js";
+registerRuntime("antigravity", import.meta.url, TOOLS);
+
 function sendMsg(obj) {
   const json = JSON.stringify(obj);
   if (framing === "lsp") {
@@ -123,6 +128,8 @@ async function handleToolCall(toolName, args = {}) {
   switch (toolName) {
     case "get_repo_context":
       return await getRepoContext(args.repo_path, cfg, meta);
+    case "explore_code":
+      return await exploreCode(args, meta);
     case "search_code":
       return await searchCode(args.repo_path, args.query, args.top_k ?? 5, cfg, meta);
     case "get_symbol":

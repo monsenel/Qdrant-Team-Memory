@@ -106,15 +106,16 @@ if [ "${CODEX_SKIP_PLUGIN_CLI:-0}" != "1" ] && command -v codex >/dev/null 2>&1;
   if CODEX_HOME="$CODEX_HOME" codex plugin marketplace add "$MARKETPLACE_DIR" >/dev/null 2>&1 && \
      CODEX_HOME="$CODEX_HOME" codex plugin add "${PLUGIN_NAME}@${MARKETPLACE_NAME}" >/dev/null 2>&1; then
     NATIVE_PLUGIN_INSTALLED=1
-    rm -rf "$CODEX_HOME/skills/qdrant-team-memory-handoff" "$CODEX_HOME/skills/qdrant-team-memory-configure"
+    rm -rf "$CODEX_HOME/skills/qdrant-team-memory-handoff" "$CODEX_HOME/skills/qdrant-team-memory-configure" "$CODEX_HOME/skills/qdrant-team-memory-explore"
   fi
 fi
 
 # 5. Fallback if codex CLI was absent or plugin subcommand unsupported
 if [ "$NATIVE_PLUGIN_INSTALLED" -eq 0 ]; then
-  rm -rf "$CODEX_HOME/skills/qdrant-team-memory-handoff" "$CODEX_HOME/skills/qdrant-team-memory-configure"
+  rm -rf "$CODEX_HOME/skills/qdrant-team-memory-handoff" "$CODEX_HOME/skills/qdrant-team-memory-configure" "$CODEX_HOME/skills/qdrant-team-memory-explore"
   cp -a "$TARGET_DIR/skills/handoff" "$CODEX_HOME/skills/qdrant-team-memory-handoff"
   cp -a "$TARGET_DIR/skills/configure" "$CODEX_HOME/skills/qdrant-team-memory-configure"
+  cp -a "$TARGET_DIR/skills/explore" "$CODEX_HOME/skills/qdrant-team-memory-explore"
 
   node -e '
   const fs = require("fs");
@@ -245,3 +246,5 @@ echo "  2. Open the local Live Telemetry & Config Web UI at http://127.0.0.1:876
 echo "       node \"$TARGET_DIR/bin/config-ui.mjs\""
 echo "     ) to set your Qdrant URL and allowlisted workspace folders."
 echo ""
+
+node "$TARGET_DIR/core/runtime.js" codex

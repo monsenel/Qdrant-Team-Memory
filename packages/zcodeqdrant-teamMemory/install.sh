@@ -26,9 +26,10 @@ cp -a "$SRC_DIR"/. "$TARGET_DIR"/
 chmod +x "$TARGET_DIR"/bin/*.mjs "$TARGET_DIR"/bin/*.sh "$TARGET_DIR"/scripts/*.mjs "$TARGET_DIR/install.sh" "$TARGET_DIR/uninstall.sh"
 
 # 1. Install skills to ~/.zcode/skills/
-rm -rf "$SKILLS_DIR/qdrant-team-memory-handoff" "$SKILLS_DIR/qdrant-team-memory-configure"
+rm -rf "$SKILLS_DIR/qdrant-team-memory-handoff" "$SKILLS_DIR/qdrant-team-memory-configure" "$SKILLS_DIR/qdrant-team-memory-explore"
 cp -a "$TARGET_DIR/skills/handoff" "$SKILLS_DIR/qdrant-team-memory-handoff"
 cp -a "$TARGET_DIR/skills/configure" "$SKILLS_DIR/qdrant-team-memory-configure"
+cp -a "$TARGET_DIR/skills/explore" "$SKILLS_DIR/qdrant-team-memory-explore"
 
 # 2. Back up ~/.zcode/cli/config.json and merge MCP server + hooks (strict ZCode schema)
 node -e '
@@ -182,3 +183,5 @@ echo "Next steps:"
 echo "  1. Restart ZCode Desktop so it connects zcodeqdrant-teammemory (check Settings -> MCP)."
 echo "  2. Open the Live Dashboard at http://127.0.0.1:8769 to manage Qdrant & allowlist folders."
 echo ""
+
+node "$TARGET_DIR/core/runtime.js" zcode

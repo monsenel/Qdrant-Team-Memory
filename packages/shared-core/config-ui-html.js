@@ -1,3 +1,5 @@
+import { savingsHome, sessionPicker } from "./savings-home.js";
+import { graphPanel } from "./graph-panel.js";
 export function renderConfigUiHtml(title = "agyqdrant-teamMemory") {
   const safeTitle = String(title || "qdrant-teamMemory").replace(/[<>&"]/g, "");
   return `<!doctype html>
@@ -53,6 +55,18 @@ export function renderConfigUiHtml(title = "agyqdrant-teamMemory") {
   .dot.ok { background: var(--ok); box-shadow: 0 0 8px rgba(34,197,94,.6); }
   .dot.warn { background: var(--warn); }
   .dot.bad { background: var(--bad); }
+  .graph-view .card { min-width:0; margin-bottom:10px }
+  .graph-view input { min-width:0; max-width:100% }
+  .graph-count { font-size:24px; font-weight:600 }
+  .graph-area { display:grid; grid-template-columns:minmax(175px,22%) minmax(0,1fr); gap:14px }
+  .graph-chart { display:grid; grid-template-columns:1fr 25px 1fr 25px 1fr; align-items:center; background:radial-gradient(#ffffff12 1px,transparent 1px) 0 0/15px 15px,var(--surface) }
+  .graph-arrow { color:var(--cyan); text-align:center; font-size:20px }
+  .graph-col { min-width:0; max-height:340px; overflow:auto; padding:4px }
+  .graph-node.btn { display:block; width:100%; margin:7px 0; text-align:left; background:var(--surface2); white-space:normal; overflow-wrap:anywhere }
+  .graph-node small { display:block; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; direction:rtl; text-align:left }
+  .graph-node.selected,.graph-node:hover { border-color:var(--accent); background:#1b3257 }
+  .graph-view pre { overflow:auto; max-height:390px; line-height:1.65; background:var(--bg); padding:12px }
+  @media(max-width:760px){.graph-area,.graph-chart { grid-template-columns:1fr } .graph-arrow{transform:rotate(90deg)} .graph-col{max-height:200px}}
   .tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--border); margin-bottom: 16px; flex-wrap: wrap; }
   .tab { background: none; border: none; border-bottom: 2px solid transparent; color: var(--muted); padding: 9px 14px; cursor: pointer; font-size: 13px; font-weight: 500; }
   .tab.active { color: var(--text); border-bottom-color: var(--accent); }
@@ -140,35 +154,221 @@ export function renderConfigUiHtml(title = "agyqdrant-teamMemory") {
   .stack-bar { height: 11px; border-radius: 999px; background: rgba(255,255,255,0.07); overflow: hidden; display: flex; gap: 1px; }
   .stack-seg { height: 100%; transition: width .25s ease; }
   .stack-leg { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 9px; font-size: 11px; color: var(--muted); }
+  :root{--bg:#0a0b11;--surface:#12141e;--surface2:#191b29;--muted:#9da3b8;--accent:#ad9bff;color-scheme:dark}
+  body{background:radial-gradient(ellipse at 50% 0,#17163055,transparent 65%),var(--bg);min-height:100vh}
+  .wrap{padding-top:0}
+  .mast{display:flex;align-items:center;justify-content:space-between;gap:32px;max-width:1216px;margin:auto;padding:0 22px}
+  .top{background:#0e0f17;border-bottom:1px solid var(--border);margin-bottom:28px}
+  .brand{font-size:17px;letter-spacing:-.65px;font-weight:650;display:flex;align-items:center;gap:10px;white-space:nowrap;color:#fafaff}
+  .mast .tabs{margin:0;border:0;flex-wrap:nowrap;overflow:auto;gap:16px;scrollbar-width:none}
+  .mast .tab{padding:22px 4px 20px;white-space:nowrap;color:#acafc2;font-weight:500;font-size:13px}
+  .mast .tab.active{color:#d3c8ff;border-color:#a78bfa}
+  .mast .tab:hover,.savings footer button:hover{color:white}
+  .tools{display:none;margin:0 0 18px}
+  body[data-view=live] .tools,body[data-view=config] .tools{display:block}
+  .savings{max-width:988px;margin:36px auto 0;font-variant-numeric:tabular-nums}
+  .s-head,.scopes,.equation,.savings footer{display:flex;align-items:center;justify-content:space-between;gap:12px}
+  .s-head h1{font-size:27px;font-weight:620;letter-spacing:-1px}
+  .s-head h2{font-size:18px;font-weight:610;letter-spacing:-.55px;margin:0}
+  .scopes{gap:8px}
+  .scopes select{background-color:var(--surface);border:1px solid #ffffff24;border-radius:10px;max-width:198px;width:auto;padding:9px 12px;cursor:pointer;color:#dedfed;font:inherit}
+  .scopes select[aria-label="Session"]{max-width:285px}
+  select[aria-label="Session"]:disabled{cursor:default;opacity:.58}
+  .balance{margin:21px 0 20px;position:relative;isolation:isolate;overflow:hidden;border-radius:22px;background:radial-gradient(ellipse at 75% 90%,#4737a5aa,transparent 54%),linear-gradient(110deg,#242044,#342765 60%,#1d285d);box-shadow:inset 0 0 0 1px #cfc4ff29}
+  .balance-copy{padding:36px 38px;position:relative}
+  .ribbon{mask-image:linear-gradient(90deg,transparent,#000 24%);position:absolute;right:0;top:0;width:64%;height:100%;pointer-events:none}
+  .net-label{font-size:15px;color:#dbd6ff;font-weight:500}
+  .net{font-size:clamp(44px,6vw,76px);font-weight:580;letter-spacing:-.058em;line-height:1.2;margin:5px 0 17px;color:white}
+  .equation{justify-content:flex-start;color:#c6c1e4;font-size:13px}
+  .equation b{color:#fff;font-weight:550}
+  .usage-pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin:0 0 20px;align-items:stretch}
+  .usage-card{--tone:#65dece;padding:18px 23px 19px;border:1px solid #ffffff16;border-radius:18px;background:linear-gradient(115deg,color-mix(in srgb,var(--tone) 4%,transparent),transparent 60%),var(--surface)}
+  .memory-usage{--tone:#baabff}
+  .usage-title,.connection,.graph-stat,.peer,.shared-count{display:flex;align-items:center}
+  .usage-title{gap:9px;color:var(--tone)}
+  .usage-title svg{width:19px;height:19px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+  .usage-title h2{font-size:15px;font-weight:600;letter-spacing:-.3px;color:var(--text);margin:0}
+  .usage-title>span{margin-left:auto;color:#b6bace;font-size:12.5px}
+  .usage-body{display:grid;align-items:center;min-height:39px;margin-top:14px;font-size:13px;color:#cdd1e0}
+  .graph-stat{display:flex;justify-content:space-between;gap:8px}
+  .graph-stat b,.shared-count b{font-size:23px;font-weight:600;letter-spacing:-.6px;color:var(--tone);vertical-align:middle;margin-right:5px;line-height:1}
+  .graph-stat button{background:transparent;border:0;color:var(--tone);font:inherit;cursor:pointer;padding:7px 0;white-space:nowrap}
+  .graph-stat button:hover{text-decoration:underline}
+  .connection{gap:7px}
+  .peer{gap:6px;font-weight:520;color:#ececf6}
+  .peer:before{content:'';width:7px;height:7px;border-radius:50%;background:var(--peer);box-shadow:0 0 10px color-mix(in srgb,var(--peer) 45%,transparent)}
+  .bridge{height:1px;flex:1;background:linear-gradient(90deg,#736a9770,#a79cec)}
+  .shared-count+.bridge{transform:rotate(180deg)}
+  .shared-count{padding:8px 12px;border:1px solid #b29bff36;background:#9882fc14;border-radius:12px;font-weight:500;color:#e2dafa}
+  .shared-count b{font-size:18px}
+  .sharing-scope,.reuse-groups p{font-size:12px;color:#aeb4cb;line-height:1.55}
+  .sharing-total{margin-top:8px;font-weight:500}
+  .sharing-total b{color:var(--tone);font-size:26px;vertical-align:middle;margin-right:4px}
+  .sharing-peers,.sharing-row{display:flex;flex-wrap:wrap;gap:8px 18px;margin-top:8px}
+  .sharing-row{justify-content:space-between}
+  .sharing-peers:empty{display:none}
+  .reuse-groups{margin-top:12px;font-size:12px}
+  .reuse-groups summary{cursor:pointer;color:var(--tone)}
+  .reuse-groups[open] summary{margin-bottom:14px}
+  .reuse-groups .connection,.peer-list{margin-top:8px}
+  @media(max-width:910px){.usage-pair{grid-template-columns:1fr;gap:12px}}
+  @media(max-width:520px){
+    .usage-card{padding:15px 14px}.usage-title h2{font-size:14px}
+    .usage-body{font-size:12px;margin-top:10px;min-height:36px}
+    .connection{gap:4px}.peer{gap:4px}.peer:before{width:5px;height:5px}
+    .shared-count{padding:7px 8px;font-size:11.5px}.shared-count b{font-size:16px}
+  }
+  @media(max-width:375px){.peer:before{display:none}.shared-count{flex-direction:column;text-align:center;max-width:90px}.shared-count b{margin:0}.graph-stat{font-size:11px}}
+  .methods{padding:23px 30px 10px;background:var(--surface);border:1px solid #ffffff15;border-radius:20px}
+  .total,.share,.savings footer{color:var(--muted);font-size:13px}
+  .band{height:8px;display:flex;gap:3px;border-radius:6px;overflow:hidden;margin:20px 0 10px}
+  .band span{min-width:3px}
+  .method{display:grid;align-items:center;grid-template-columns:38px 1fr auto 62px;gap:15px;padding:15px 0}
+  .method+.method{border-top:1px solid #ffffff0e}
+  .method b,.method strong{font-size:14px;font-weight:570}
+  .method strong{font-size:16px;letter-spacing:-.4px}
+  .share{text-align:right}
+  .method small{display:block;font-size:12.5px;margin-top:2px;color:var(--muted)}
+  .glyph{display:grid;place-items:center;width:38px;height:38px;border-radius:12px;color:var(--tone);background:color-mix(in srgb,var(--tone) 12%,transparent)}
+  .glyph svg{width:21px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linejoin:round;stroke-linecap:round}
+  .savings footer{margin:18px 3px;font-size:12px}
+  .savings footer button{border:0;background:none;color:#b9aaff;cursor:pointer;font:inherit}
+  .mobile-nav{display:none}
+  @media(max-width:940px){
+    .mast{flex-direction:column;align-items:stretch;padding-top:15px;gap:4px}
+    .mast .tab{padding:12px 2px}
+    .top{margin-bottom:18px}.savings{margin-top:20px}
+  }
+  @media(max-width:650px){
+    .mast{flex-direction:row;align-items:center;padding-block:13px}
+    .mast .tabs{display:none}
+    .mobile-nav{display:block;width:auto;max-width:45%;font:inherit}
+    .mast,.wrap{padding-inline:16px}.s-head{flex-wrap:wrap;gap:5px}
+    .scopes{width:100%;margin-top:9px}.scopes select{min-width:0;flex:1;max-width:50%}
+    .balance-copy{padding:22px 18px}.balance{margin:15px 0;border-radius:17px}
+    .ribbon{opacity:.44;width:80%;right:-32%}
+    .net{font-size:clamp(36px,11vw,55px);overflow-wrap:anywhere}.equation{font-size:12px;gap:6px;flex-wrap:wrap}
+    .methods{padding:18px 16px 6px}.total{font-size:12px}.band{margin:14px 0 5px}
+    .method{grid-template-columns:31px 1fr auto;gap:2px 10px;padding:13px 0}
+    .glyph{width:31px;height:31px;grid-row:1/3;align-self:start}.glyph svg{width:17px}
+    .method div{grid-row:1/3}.method b,.method strong{font-size:13px}
+    .method small,.share,.savings footer{font-size:11px}.share{grid-column:3}.method strong{text-align:right}
+  }
+  .sharing-scope{margin:-4px 2px 10px}
+  .usage-card .usage-body{display:grid;grid-template-columns:1fr;grid-auto-rows:max-content;align-content:start;gap:10px;margin-top:14px}
+  .usage-card .sharing-total,.usage-card .sharing-peers,.usage-card .reuse-groups{margin:0}
+  .usage-card .sharing-total{display:flex;align-items:center;gap:4px}
+  .usage-card .sharing-total b{font-size:26px;margin-right:4px;line-height:1.35}
+  .graph-stat button{justify-self:start;padding:0;font-size:12px;line-height:1.5}
+  .usage-note{min-height:32px;display:flex;align-items:center}
+  .page-intro:empty,[hidden]{display:none!important}
+  body:not([data-view=home]) .wrap{max-width:1032px}
+  .page-intro{margin:36px auto 24px}
+  .page-intro h1{font-size:27px;letter-spacing:-1px;font-weight:620}
+  .page-intro p{color:var(--muted);margin:6px 0;font-size:14px}
+  #panel :is(.card,.mem,.analysis-card,.metric-strip){background:linear-gradient(120deg,#ffffff03,transparent 60%),var(--surface);border:1px solid #ffffff16;border-radius:18px;padding:22px;margin-bottom:14px;min-width:0;overflow-wrap:anywhere}
+  #panel .card-title{font-size:16px;letter-spacing:-.32px;flex-wrap:wrap;gap:12px}
+  #panel .card-title .muted{font-size:11px;font-weight:400}
+  #panel :is(.row,.grid,.split,.grid2,.graph-area,.graph-chart)>*{min-width:0;max-width:100%}
+  #panel .btn,.tools .btn,.sess-pill{border-radius:10px;background:#ffffff06;border:1px solid #ffffff1a;color:#dadced;font-weight:500;padding:9px 13px}
+  #panel :is(.btn,.sess-pill):hover{background:#b5a2ff1f;border-color:#b5a2ff66}
+  #panel .btn.primary,.sess-pill.active{background:#b8a7ff;color:#171328;border-color:transparent;font-weight:600}
+  #panel .btn.danger{color:#ffa2ae;background:transparent}
+  #panel .btn.warn{color:#efc394}
+  #panel :is(input:not([type=checkbox]),select,textarea):not(.savings *){background:#0d0f18;border-color:#ffffff21;border-radius:10px;min-width:0;padding:11px 12px;max-width:100%}
+  #panel :is(.grow,input.grow){flex:1 1 220px}
+  #panel input[type=checkbox]{accent-color:#b8a7ff}
+  #panel :focus-visible{outline:2px solid #b8a7ff;outline-offset:2px}
+  #panel summary{cursor:pointer;color:#c4b7ff;line-height:1.5}
+  #panel details[open]>summary{margin-bottom:14px}
+  .project-row,.project-counts,.settings-nav,.metric-strip,.repo-search{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+  .settings-nav,.repo-search{margin-bottom:18px}
+  .project-row{justify-content:space-between}
+  .project-row h2{font-size:17px;font-weight:600;margin:0 0 5px}
+  .project-counts{gap:18px;color:var(--muted);font-variant-numeric:tabular-nums}
+  .project-counts b{color:#f3f2ff}
+  .project details{margin-top:10px;font-size:12px}
+  .library-count{color:var(--muted);margin:20px 0 12px;font-size:13px}
+  .library{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+  #panel .library .mem{display:flex;flex-direction:column;line-height:1.65;gap:10px;margin:0}
+  .mem>.row{align-items:start;flex-wrap:nowrap}
+  .mem>.row .btn{white-space:nowrap;flex-shrink:0}
+  .mem>.row>.row{font-size:11px;color:var(--muted)}
+  #panel .mem .btn{border:none;font-size:12px;padding:4px 0}
+  .mem .badge.kind{background:#ac95ff1a;color:#c9bbff;border:0;padding:4px 9px}
+  #panel .metric-strip{gap:0;background:linear-gradient(105deg,#242143,#161829 65%,#16262d)}
+  .metric-strip>div{flex:1;display:grid;gap:6px;color:#c4c4dc;font-size:12px;padding-left:15px}
+  .metric-strip strong{font-weight:550;font-size:26px;color:#fafaff}
+  [data-view=live] .tools .pills,[data-view=live] .tools .warn,[data-view=config] .tools .chk{display:none}
+  [data-view=config] .tools{display:flex;flex-wrap:wrap;gap:10px;justify-content:space-between}
+  [data-view=config] .card>details,[data-view=config] .card>p.muted{padding:12px 0;border-top:1px solid #ffffff10;margin:0}
+  [data-view=config] .card .chk{padding:8px 0}
+  [data-view=config] .pills{max-width:100%;overflow-wrap:anywhere}
+  .analysis-card>summary{font-weight:550}
+  .analysis-card .grid2>*{overflow:auto}
+  #panel .ev-list{max-height:395px;border:0;background:transparent}
+  #panel .ev-row{grid-template-columns:64px minmax(0,1fr) auto;gap:4px 12px;padding:12px;border-radius:10px}
+  .ev-row span:nth-child(2){font:550 13px system-ui;text-transform:capitalize}
+  .ev-row span:nth-child(3){grid-area:2/2/3/4}
+  #panel .ev-row.sel{background:#a18bff1a}
+  #panel .inspector{border:1px solid #ffffff14;border-radius:12px;overflow-wrap:anywhere;line-height:1.7;background:#0c0e17}
+  .graph-view form.row{gap:10px}
+  .graph-view>p{font-size:12px;margin:12px 0 20px}
+  #panel .graph-view .kpis .card{margin:0;padding:16px}
+  #panel .graph-chart{background:radial-gradient(#ffffff12 1px,transparent 1px) 0 0/16px 16px,linear-gradient(120deg,#19172d,#101923);grid-template-columns:minmax(0,1fr) 20px minmax(0,1fr) 20px minmax(0,1fr)}
+  #panel .graph-node.selected{background:#362e60;color:#eeeaff;border-color:#ad9bff}
+  #panel .graph-node{padding:12px;overflow:hidden;text-align:left}
+  #panel .graph-view pre{border-radius:12px;color:#cbc9eb;padding:16px}
+  .graph-view .graph-count{color:#d2c8ff;font-weight:550}
+  @media(max-width:800px){
+    .library,#panel .graph-chart,.graph-area,#panel .grid,#panel .grid2{grid-template-columns:minmax(0,1fr)}
+    .metric-strip>div{flex:0 0 50%;padding:8px}
+    .graph-view .kpis{grid-template-columns:repeat(2,minmax(0,1fr))}
+    #panel :is(.card,.mem,.analysis-card,.metric-strip){padding:15px}
+    .settings-nav,.project-counts{gap:7px}
+    .project-counts{font-size:12px}
+    .rule{flex-wrap:wrap}
+    .graph-view form input,.library+.row{flex:1 1 100%}
+    .bar-row{grid-template-columns:1fr 1fr}
+    .bar-row .bar-track{display:none}
+  }
+
 </style>
 </head>
-<body>
+<body data-view="home">
+<header class="top"><div class="mast">
+  <div class="brand"><svg width="30" height="30" viewBox="0 0 32 32" aria-hidden="true">
+    <path fill="#7560ed" d="M1 21l15-8 15 8-15 8z"/>
+    <path fill="#a192fc" d="M1 16l15-8 15 8-15 8z"/>
+    <path fill="#d5caff" d="M1 11l15-8 15 8-15 8z"/>
+  </svg>Team Memory</div>
+  <nav class="tabs" aria-label="Dashboard">
+    <button class="tab active" data-tab="home" onclick="switchTab('home')">Overview</button>
+    <button class="tab" data-tab="live" onclick="switchTab('live')">Activity</button>
+    <button class="tab" data-tab="graph" onclick="switchTab('graph')">Code Graph</button>
+    <button class="tab" data-tab="repos" onclick="switchTab('repos')">Repositories</button>
+    <button class="tab" data-tab="memories" onclick="switchTab('memories')">Memories</button>
+    <button class="tab" data-tab="allowlist" onclick="switchTab('allowlist')">Allowlist</button>
+    <button class="tab" data-tab="config" onclick="switchTab('config')">Settings</button>
+  </nav>
+  <select class="mobile-nav" aria-label="Dashboard page" onchange="switchTab(this.value)">
+    <option value="home">Overview</option><option value="live">Activity</option><option value="graph">Code Graph</option>
+    <option value="repos">Repositories</option><option value="memories">Memories</option>
+    <option value="allowlist">Allowlist</option><option value="config">Settings</option>
+  </select>
+</div></header>
 <div class="wrap">
-  <div class="hero">
-    <div>
-      <div class="eyebrow">Qdrant Team Memory · Live Analytics &amp; Control</div>
-      <h1>${safeTitle}</h1>
-      <p class="sub">Real-time session telemetry, token savings, Qdrant AST index, allowlist rules, and memory inspector</p>
-    </div>
+  <div id="notice"></div>
+  <div class="page-intro"></div>
+  <div class="tools">
+    <div class="pills" id="pills"></div>
     <div class="row">
+
       <label class="chk"><input type="checkbox" id="auto-ref" checked onchange="toggleAuto()" /> Auto-refresh (5s)</label>
       <button class="btn" onclick="refreshAll()">Refresh</button>
       <button class="btn warn" onclick="unloadVram()">Free Ollama VRAM</button>
-      <button class="btn primary" onclick="switchTab('config')">Configure</button>
     </div>
   </div>
-
-  <div class="pills" id="pills"></div>
-  <div id="notice"></div>
-
-  <div class="tabs">
-    <button class="tab active" data-tab="live" onclick="switchTab('live')">Live Session</button>
-    <button class="tab" data-tab="config" onclick="switchTab('config')">Configuration</button>
-    <button class="tab" data-tab="allowlist" onclick="switchTab('allowlist')">Allowlist</button>
-    <button class="tab" data-tab="repos" onclick="switchTab('repos')">Repositories</button>
-    <button class="tab" data-tab="memories" onclick="switchTab('memories')">Memories</button>
-  </div>
-
   <div id="panel"></div>
 </div>
 <script>
@@ -176,10 +376,10 @@ let state = {
   overview: null,
   telemetry: null,
   memories: [],
-  tab: 'live',
-  tabInit: false,
+  tab: 'home',
   selectedPlatform: '',
   selectedSession: '',
+  latest: false,
   configHarness: '',
   evFilter: 'all',
   selectedEvent: null,
@@ -220,11 +420,27 @@ function flash(msg, isErr = false) {
     '<div class="banner ' + (isErr ? 'err' : 'ok') + '"><span>' + esc(msg) + '</span><button class="btn" onclick="this.parentElement.remove()">Dismiss</button></div>';
 }
 
+${sessionPicker.toString()}
+${savingsHome.toString()}
+${graphPanel.toString()}
 function switchTab(t) {
+  if (t === 'graph' || location.hash === '#graph') history.replaceState(null, '', t === 'graph' ? '#graph' : location.pathname);
+  document.body.dataset.view = t;
+  const headings = {
+    live:['Activity','See which tools ran and what they returned.'],
+    graph:['Code graph','Trace a function through its callers and dependencies.'],
+    repos:['Repositories','Browse indexed code and the memories linked to each project.'],
+    memories:['Memories','Find decisions, handoffs and lessons from your projects.'],
+    allowlist:['Workspace access','Choose which folders Team Memory can read. The most specific rule wins.'],
+    config:['Settings','Check plugin status and manage connections and harness rules.']
+  };
+  const heading = headings[t];
+  document.querySelector('.page-intro').innerHTML = heading ? '<h1>'+heading[0]+'</h1><p>'+heading[1]+'</p>' : '';
+  document.querySelector('.mobile-nav').value = t;
   state.tab = t;
   document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b.dataset.tab === t));
   if (t === 'memories') loadMemories();
-  else if (t === 'live') refreshAll();
+  else if (t === 'live' || t === 'home') { renderPanel(); refreshAll(); }
   else renderPanel();
 }
 
@@ -233,29 +449,31 @@ function toggleAuto() {
   const chk = document.getElementById('auto-ref');
   if (chk && chk.checked) {
     state.autoTimer = setInterval(() => {
-      if (state.tab === 'live') refreshAll(true);
+      if (state.tab === 'live' || (state.tab === 'home' && !document.hidden && document.activeElement?.tagName !== 'SELECT')) refreshAll(true);
     }, 5000);
   }
 }
 
 async function refreshAll(silent = false) {
   try {
-    const requestedSession = state.selectedSession;
+    const requestedLatest = state.latest;
     const requestedPlatform = state.selectedPlatform;
     const params = new URLSearchParams();
     if (requestedPlatform) params.set('platform', requestedPlatform);
-    if (requestedSession) params.set('session_id', requestedSession);
+    if (requestedPlatform && requestedLatest) params.set('latest', '1');
     const q = params.size ? '?' + params : '';
-    const [ov, tel] = await Promise.all([api('/overview'), api('/telemetry' + q)]);
-    if (requestedSession !== state.selectedSession || requestedPlatform !== state.selectedPlatform) return;
+    const [ov, tel] = await Promise.all([
+      silent && state.tab === 'home' && state.overview ? state.overview : api('/overview'),
+      api('/telemetry' + q)
+    ]);
+    if (requestedLatest !== state.latest || requestedPlatform !== state.selectedPlatform) return;
     const knownSessions = ov.knownSessions || [];
-    const knownHasSess = knownSessions.some(s => s.key === requestedSession);
-    if (requestedSession && !tel.currentSession && !knownHasSess) {
-      state.selectedSession = '';
-      return refreshAll(silent);
-    }
+    const selectedKey = requestedPlatform && requestedLatest ? tel.currentSession?.key || '' : '';
+    if (selectedKey !== state.selectedSession) state.selectedEvent = null;
+    state.selectedSession = selectedKey;
     const knownHasPlat = knownSessions.some(s => s.platform === requestedPlatform);
     if (requestedPlatform && !tel.platforms?.some(p => p.platform === requestedPlatform) && !knownHasPlat) {
+      state.latest = false;
       state.selectedPlatform = '';
       state.selectedSession = '';
       return refreshAll(silent);
@@ -265,15 +483,8 @@ async function refreshAll(silent = false) {
     if (!state.configHarness) {
       state.configHarness = ov.lockedPlatform || ov.defaultPlatform || 'antigravity';
     }
-    if (!state.tabInit) {
-      state.tabInit = true;
-      if (ov?.health?.qdrant?.ok === false) {
-        switchTab('config');
-        return;
-      }
-    }
     renderPills();
-    if (!silent || state.tab === 'live') renderPanel();
+    if (state.tab !== 'graph' && (!silent || state.tab === 'live' || state.tab === 'home')) renderPanel();
   } catch (e) {
     if (!silent) flash(e.message, true);
   }
@@ -433,10 +644,21 @@ function renderSavings(sum, scope) {
 }
 
 function renderPanel() {
+  if (state.tab === 'graph') return graphPanel(document.getElementById('panel'),api);
   const ov = state.overview;
   if (!ov) return;
   const el = document.getElementById('panel');
 
+  if (state.tab === 'home') {
+    const html = savingsHome(state.telemetry || {}, state, esc, fmtNum);
+    if (state.homeHtml !== html || !el.querySelector('.savings')) {
+      const expanded = el.querySelector?.('.reuse-groups')?.open;
+      el.innerHTML = html;
+      if (expanded) el.querySelector('.reuse-groups')?.setAttribute('open','');
+    }
+    state.homeHtml = html;
+    return;
+  }
   if (state.tab === 'live') {
     const tel = state.telemetry || { sessions: [], lifetime: {}, summary: {}, savingsBreakdown: [], timeline: [], opStats: [], recentEvents: [] };
     const sum = tel.summary || {};
@@ -445,18 +667,18 @@ function renderPanel() {
     const memoryDetail = memoryActivity
       ? (sum.memoriesSaved||0)+' saved · '+(sum.memoriesRecalled||0)+' recalled · '+(sum.searches||0)+' code · '+automaticHints+(automaticHints===1 ? ' auto hint' : ' auto hints')
       : 'No memory or search activity recorded';
-    const sessions = tel.sessions || [];
     const repos = ov.repos || [];
     const maxChunks = Math.max(1, ...repos.map(r => r.code_chunks || 0));
     const maxOp = Math.max(1, ...(tel.opStats || []).map(o => o.count || 0));
     const filteredEvents = (tel.recentEvents || []).filter(ev => {
       if (state.evFilter === 'guards') return ev.event.startsWith('read_guard') || ev.event.startsWith('bash_read_guard') || ev.event === 'rtk_rewrite' || ev.event === 'rtk_compress';
-      if (state.evFilter === 'search') return ev.event === 'search_code' || ev.event === 'auto_search_code' || ev.event === 'code_hints' || ev.event === 'get_symbol';
+      if (state.evFilter === 'graph') return ev.event.startsWith('graph_');
+      if (state.evFilter === 'search') return ev.event === 'search_code' || ev.event === 'graph_search' || ev.event === 'auto_search_code' || ev.event === 'code_hints' || ev.event === 'get_symbol';
       if (state.evFilter === 'memory') return ev.event.includes('memory') || ev.event === 'session_start' || ev.event === 'get_repo_context';
       if (state.evFilter === 'index') return ev.event.startsWith('index_');
       return true;
     });
-    const selEv = state.selectedEvent || filteredEvents[0] || null;
+    const selEv = filteredEvents.find(e=>e.id===state.selectedEvent?.id) || filteredEvents[0] || null;
     const platform = state.selectedPlatform || '';
     const hasKnown = Array.isArray(ov.knownSessions);
     const platMap = new Map();
@@ -469,15 +691,6 @@ function renderPanel() {
       }
     }
     const platformList = [...platMap.values()];
-    const choices = hasKnown
-      ? ov.knownSessions.filter(s =>
-          (!platform || s.platform === platform) &&
-          s.sessionId !== 'mcp' &&
-          s.platform !== 'unknown' &&
-          (s.netTokensSavedEst !== 0 || s.hasOverrides || s.isActiveSession)
-        )
-      : sessions.filter(s => s.platform === platform && s.netTokensSavedEst !== 0);
-    const showPicker = choices.length > 0 && (Boolean(platform) || choices.some(s => s.hasOverrides || s.isActiveSession));
     const breakdown = (tel.savingsBreakdown || []).filter(item => item.tokens > 0);
     const scope = platform ? platform + (state.selectedSession ? ' · selected session' : ' · platform total') : (state.selectedSession ? 'selected session' : 'All platforms');
     const selSessScope = state.selectedSession ? effectiveForScope(state.selectedSession) : null;
@@ -488,6 +701,7 @@ function renderPanel() {
       ? (Object.keys(selSessScope.overrides.rules || {}).length + Object.keys(selSessScope.overrides.hooks || {}).length + Object.keys(selSessScope.overrides.opencodeRetrieval || {}).length + (selSessScope.overrides.handoffNudgeSteps !== undefined ? 1 : 0))
       : 0;
 
+    const scroll = el.querySelector?.(".ev-list")?.scrollTop || 0;
     el.innerHTML =
       '<div class="sess-bar">' +
       '<button class="sess-pill'+(!platform?' active':'')+'" onclick="selectPlatform()">All platforms</button>' +
@@ -498,20 +712,35 @@ function renderPanel() {
       ).join('') +
       '<button class="btn" style="margin-left:auto" onclick="resetTelemetry()">Reset Stats</button>' +
       '</div>' +
-      (showPicker ? '<label class="session-picker"><span>Session</span><select onchange="selectSession(this.value)">'+
-        '<option value="">'+(platform ? 'Platform total' : 'All sessions')+'</option>'+
-        choices.map(s => '<option value="'+esc(s.key)+'"'+(s.key===state.selectedSession?' selected':'')+'>'+
-          (hasKnown ? (esc(s.platform) + ' · ' + esc(String(s.sessionId).slice(0,18))) : esc(s.sessionId.slice(0,12))) +
-          (s.lastSeenAt ? ' · ' + esc(new Date(s.lastSeenAt).toLocaleString()) : (s.lastEventAt ? ' · ' + esc(new Date(s.lastEventAt).toLocaleString()) : '')) +
-          (s.netTokensSavedEst ? ' · '+fmtNum(s.netTokensSavedEst)+' net' : '') +
-          (s.hasOverrides ? ' [custom]' : '') + '</option>').join('')+
-        '</select></label>' : '') +
+      '<label class="session-picker"><span>Session</span>'+sessionPicker(tel,state,esc)+'</label>' +
       (state.selectedSession && selSessScope?.hasOverrides ? '<div class="card"><div class="row">' +
         '<span class="badge kind">Custom Session Overrides (' + selOvCount + ')</span>' +
         '<span class="mono muted">' + esc(state.selectedSession) + '</span>' +
         '<button class="btn warn" style="margin-left:auto" onclick="resetSessionOverrides(' + esc(JSON.stringify(state.selectedSession)) + ')">Reset Session to Harness Defaults</button>' +
         '</div></div>' : '') +
 
+      '<div class="metric-strip">'+
+      [['Graph reminders',sum.graphPrompts],['Graph calls',sum.graphAttempts],['Graph hits',sum.graphSearches],['Memory recalls',sum.sharedMemoryUses]].map(([title,n])=>'<div><span>'+title+'</span><strong>'+fmtNum(n||0)+'</strong></div>').join('')+'</div>'+
+      '<div class="card"><div class="card-title"><span>Recent events</span><div class="row">' +
+      ['all','graph','guards','search','memory','index'].map(f => '<button class="btn'+(state.evFilter===f?' primary':'')+'" onclick="state.evFilter=\\''+f+'\\';renderPanel()">'+f+'</button>').join('') +
+      '</div></div><div class="split">' +
+      '<div class="ev-list">' +
+      (filteredEvents.length ? filteredEvents.slice(0, 80).map(ev =>
+        '<div class="ev-row'+(selEv && selEv.id===ev.id ? ' sel':'')+'" onclick="selectEv('+esc(JSON.stringify(ev.id))+')">' +
+        '<span class="muted mono">'+esc(String(ev.ts||'').slice(11,19))+'</span>' +
+        '<span class="mono">'+esc(ev.event.replaceAll('_',' '))+'</span>' +
+        '<span class="muted" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'+esc(ev.detail || ev.repoId)+'</span>' +
+        '<span class="mono" style="color:'+(ev.tokensSavedEst?'#86efac':'#8f98ad')+'">'+(ev.tokensSavedEst?('+'+ev.tokensSavedEst+'t'):(ev.latencyMs+'ms'))+'</span></div>'
+      ).join('') : '<div class="muted" style="padding:18px">No events recorded yet for this filter.</div>') +
+      '</div>' +
+      '<div class="inspector">' +
+      (selEv ? '<div class="row" style="margin-bottom:8px"><span class="pbadge '+esc(selEv.platform)+'">'+esc(selEv.platform)+'</span><span class="mono"><b>'+esc(selEv.event)+'</b></span><span class="badge '+(selEv.ok!==false?'allow':'exclude')+'">'+(selEv.ok!==false?'OK':'ERR')+'</span></div>' +
+        '<div class="mono muted" style="margin-bottom:6px">Time: '+esc(selEv.ts)+' | Session: '+esc(selEv.sessionId)+'</div>' +
+        '<div class="mono muted" style="margin-bottom:6px">Repo: '+esc(selEv.repoId || '-')+' | Latency: '+selEv.latencyMs+' ms | Saved: '+selEv.tokensSavedEst+' tok</div>' +
+        '<div style="padding:8px;background:#090b10;border-radius:6px;white-space:pre-wrap" class="mono">'+esc(selEv.detail || '(no extra detail)')+'</div>'
+        : '<div class="muted">Click an event on the left to inspect its full telemetry record.</div>') +
+      '</div></div></div>' +
+      '<details class="analysis-card" '+(state.analytics?'open':'')+' ontoggle="if(this.isConnected)state.analytics=this.open"><summary>Token savings, latency and usage trends</summary>' +
       '<div class="savings-hero">' +
       renderSavings(sum, scope) +
       '<div class="savings-sub"><span>Share of gross savings by category</span>'+
@@ -544,25 +773,8 @@ function renderPanel() {
       ).join('') : '<div class="muted">No indexed repositories in Qdrant yet.</div>') +
       '</div></div>' +
 
-      '<div class="card"><div class="card-title"><span>Live Event Stream &amp; Inspector</span><div class="row">' +
-      ['all','guards','search','memory','index'].map(f => '<button class="btn'+(state.evFilter===f?' primary':'')+'" onclick="state.evFilter=\\''+f+'\\';renderPanel()">'+f+'</button>').join('') +
-      '</div></div><div class="split">' +
-      '<div class="ev-list">' +
-      (filteredEvents.length ? filteredEvents.slice(0, 80).map(ev =>
-        '<div class="ev-row'+(selEv && selEv.id===ev.id ? ' sel':'')+'" onclick="selectEv('+esc(JSON.stringify(ev.id))+')">' +
-        '<span class="muted mono">'+esc(String(ev.ts||'').slice(11,19))+'</span>' +
-        '<span class="mono">'+esc(ev.event)+'</span>' +
-        '<span class="muted" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'+esc(ev.detail || ev.repoId)+'</span>' +
-        '<span class="mono" style="color:'+(ev.tokensSavedEst?'#86efac':'#8f98ad')+'">'+(ev.tokensSavedEst?('+'+ev.tokensSavedEst+'t'):(ev.latencyMs+'ms'))+'</span></div>'
-      ).join('') : '<div class="muted" style="padding:18px">No events recorded yet for this filter.</div>') +
-      '</div>' +
-      '<div class="inspector">' +
-      (selEv ? '<div class="row" style="margin-bottom:8px"><span class="pbadge '+esc(selEv.platform)+'">'+esc(selEv.platform)+'</span><span class="mono"><b>'+esc(selEv.event)+'</b></span><span class="badge '+(selEv.ok!==false?'allow':'exclude')+'">'+(selEv.ok!==false?'OK':'ERR')+'</span></div>' +
-        '<div class="mono muted" style="margin-bottom:6px">Time: '+esc(selEv.ts)+' | Session: '+esc(selEv.sessionId)+'</div>' +
-        '<div class="mono muted" style="margin-bottom:6px">Repo: '+esc(selEv.repoId || '-')+' | Latency: '+selEv.latencyMs+' ms | Saved: '+selEv.tokensSavedEst+' tok</div>' +
-        '<div style="padding:8px;background:#090b10;border-radius:6px;white-space:pre-wrap" class="mono">'+esc(selEv.detail || '(no extra detail)')+'</div>'
-        : '<div class="muted">Click an event on the left to inspect its full telemetry record.</div>') +
-      '</div></div></div>';
+      '</details>';
+    if (scroll) el.querySelector('.ev-list').scrollTop = scroll;
     return;
   }
 
@@ -584,6 +796,15 @@ function renderPanel() {
     ];
 
     el.innerHTML =
+      '<div class="settings-nav">'+['Plugins','Connection','Embeddings','Harness rules'].map((label,i)=>'<button class="btn" onclick="settingsPage('+i+')">'+label+'</button>').join('')+'</div>'+
+      '<div class="card"><div class="card-title">Running plugins</div>' +
+      harnessNames.filter(([id]) => !ov.lockedPlatform || ov.lockedPlatform === id).map(([id,name]) => {
+        const running = ov.runtimes?.[id] || [];
+        if (!running.length) return '<p class="muted">'+name+' · Activation unverified</p>';
+        return running.map(r => '<details><summary>'+name+' · v'+esc(r.version)+' · '+
+          (r.restart ? 'Restart required' : r.graph ? 'Graph tool registered' : 'Graph tool missing')+
+          '</summary><p class="mono muted">'+esc(r.tools.join(', '))+'</p></details>').join('');
+      }).join('') + '<p class="muted">Open or restart the harness to refresh its tools. Registration does not guarantee a tool was called.</p></div>' +
       '<div class="card"><div class="card-title"><span>Qdrant Connection (Shared)</span><span class="mono muted">' + esc(ov.configPath || '') + '</span></div>' +
       '<div class="grid">' +
       '<label class="fld">Qdrant URL<input id="c-qurl" class="mono" value="' + esc(c.qdrantUrl) + '" /></label>' +
@@ -653,45 +874,47 @@ function renderPanel() {
       ) : '') +
       '</div>' +
       '<div class="row" style="margin-top:14px;justify-content:flex-end">' +
-      '<button class="btn primary" onclick="saveConfig()">Save Configuration</button>' +
+      '<button class="btn primary" onclick="saveConfig()">Save changes</button>' +
       '</div></div>';
+    const save = el.querySelector('[onclick="saveConfig()"]').parentElement;
+    save.classList.add('save-bar');
+    el.append(save);
+    settingsPage(state.settingsPage || 0);
   } else if (state.tab === 'allowlist') {
     const pol = ov.policy || { allow_file: '', rules: [], raw: '' };
     el.innerHTML =
-      '<div class="card"><div class="card-title"><span>Add Folder Rule (subfolders included automatically)</span><span class="mono muted">' + esc(pol.allow_file) + '</span></div>' +
+      '<div class="card"><div class="card-title"><span>Add a folder</span><span class="mono muted">' + esc(pol.allow_file) + '</span></div>' +
       '<div class="row">' +
       '<input id="r-path" class="mono grow" placeholder="/path/to/workspace" />' +
-      '<button class="btn primary" onclick="addRule(false)">+ Allow (+ subfolders)</button>' +
-      '<button class="btn danger" onclick="addRule(true)">+ Exclude (!)</button>' +
+      '<button class="btn primary" onclick="addRule(false)">Allow folder</button>' +
+      '<button class="btn danger" onclick="addRule(true)">Exclude</button>' +
       '</div></div>' +
-      '<div class="card"><div class="card-title"><span>Active Rules (longest match wins)</span></div>' +
+      '<div class="card"><div class="card-title"><span>Folder rules</span></div>' +
       (pol.rules.length ? pol.rules.map(r =>
         '<div class="rule"><div class="row"><span class="badge ' + esc(r.kind) + '">' + esc(r.kind) + '</span><span class="mono">' + esc(r.path) + '</span></div>' +
         '<button class="btn danger" onclick="removeRule(' + esc(JSON.stringify(r.raw)) + ')">Remove</button></div>'
       ).join('') : '<div class="muted">No rules yet. Add your workspace folder above.</div>') +
       '</div>' +
-      '<div class="card"><div class="card-title"><span>Test Any Folder or File Path</span></div>' +
+      '<div class="card"><div class="card-title"><span>Check access</span></div>' +
       '<div class="row"><input id="chk-path" class="mono grow" placeholder="/path/to/project" /><button class="btn" onclick="checkPath()">Check</button></div>' +
       '<div id="chk-out" style="margin-top:8px"></div></div>' +
-      '<div class="card"><div class="card-title"><span>Raw allow.txt</span></div>' +
+      '<details class="analysis-card"><summary>Edit allow.txt</summary>' +
       '<textarea id="raw-allow" class="mono">' + esc(pol.raw) + '</textarea>' +
-      '<div class="row" style="margin-top:8px;justify-content:flex-end"><button class="btn primary" onclick="saveRawAllow()">Save allow.txt</button></div></div>';
+      '<div class="row" style="margin-top:8px;justify-content:flex-end"><button class="btn primary" onclick="saveRawAllow()">Save allow.txt</button></div></details>';
   } else if (state.tab === 'repos') {
     const repos = ov.repos || [];
     el.innerHTML =
-      '<div class="card"><div class="card-title"><span>Index Repository Manually</span></div>' +
-      '<div class="row"><input id="idx-path" class="mono grow" placeholder="/path/to/project" /><button class="btn primary" onclick="indexRepo()">Index Now</button></div></div>' +
-      '<div class="card" style="overflow-x:auto">' +
-      (repos.length ? '<table><thead><tr><th>Repo ID</th><th class="num">AST Chunks</th><th class="num">Memories</th><th class="num">Cached Files</th><th>Actions</th></tr></thead><tbody>' +
-        repos.map(r => '<tr><td class="mono">' + esc(r.repo_id) + '</td><td class="num">' + fmtNum(r.code_chunks||0) + '</td><td class="num">' + (r.team_memories||0) + '</td><td class="num">' + (r.cached_files||0) + '</td>' +
-          '<td><div class="row">' +
-          '<button class="btn" onclick="openRepoMemories(' + esc(JSON.stringify(r.repo_id)) + ')">Memories</button>' +
-          '<button class="btn" onclick="pruneHandoffs(' + esc(JSON.stringify(r.repo_id)) + ')">Prune Handoffs</button>' +
-          '<button class="btn warn" onclick="purgeRepo(' + esc(JSON.stringify(r.repo_id)) + ', true)">Purge Chunks</button>' +
-          '<button class="btn danger" onclick="purgeRepo(' + esc(JSON.stringify(r.repo_id)) + ', false)">Purge All</button>' +
-          '</div></td></tr>').join('') +
-        '</tbody></table>' : '<div class="muted">No indexed repositories in Qdrant yet.</div>') +
-      '</div>';
+      '<div class="row repo-search"><input class="grow" placeholder="Find a repository" aria-label="Find a repository" oninput="filterRepos(this.value)"><button class="btn primary" onclick="document.getElementById(&quot;add-index&quot;).toggleAttribute(&quot;hidden&quot;)">Index repository</button></div>'+
+      '<div id="add-index" class="card" hidden><div class="row"><input id="idx-path" class="mono grow" placeholder="/path/to/project"><button class="btn primary" onclick="indexRepo()">Index now</button></div></div>'+
+      repos.map(r=>{
+        const id=esc(JSON.stringify(r.repo_id));
+        return '<article class="card project"><div class="project-row"><div><h2>'+esc(r.repo_id.split('/').pop())+'</h2><span class="muted">'+esc(r.repo_id)+'</span></div>'+
+          '<div class="project-counts"><span><b>'+fmtNum(r.code_chunks||0)+'</b> chunks</span><span><b>'+fmtNum(r.cached_files||0)+'</b> files</span>'+
+          '<button class="btn" onclick="openRepoMemories('+id+')">'+fmtNum(r.team_memories||0)+' memories →</button></div></div>'+
+          '<details><summary>Manage</summary><div class="row"><button class="btn" onclick="pruneHandoffs('+id+')">Prune handoffs</button>'+
+          '<button class="btn warn" onclick="purgeRepo('+id+', true)">Purge chunks</button>'+
+          '<button class="btn danger" onclick="purgeRepo('+id+', false)">Purge all</button></div></details></article>';
+      }).join('') + '<p id="repo-empty" '+(repos.length?'hidden':'')+'>No repositories found.</p>';
   } else {
     const repos = ov.repos || [];
     const filtered = state.memories.filter(m => {
@@ -710,17 +933,29 @@ function renderPanel() {
       '<option value="">All kinds</option>' +
       ['decision','gotcha','rejected_approach','handoff','architecture'].map(k => '<option value="'+k+'"'+(state.kindFilter===k?' selected':'')+'>'+k+'</option>').join('') +
       '</select>' +
-      '<input class="grow" placeholder="Filter text..." value="' + esc(state.textFilter) + '" oninput="state.textFilter=this.value;renderPanel()" />' +
+      '<input class="grow" id="mem-query" placeholder="Search memories" value="' + esc(state.textFilter) + '" oninput="state.textFilter=this.value;const pos=this.selectionStart;renderPanel();const q=document.getElementById(&quot;mem-query&quot;);q.focus();q.setSelectionRange(pos,pos)" />' +
       '</div></div>' +
+      '<div class="library-count">'+filtered.length+' memories</div><div class="library">'+
       (filtered.length ? filtered.map(m =>
         '<div class="mem"><div class="row" style="justify-content:space-between;margin-bottom:6px">' +
-        '<div class="row"><span class="badge kind">' + esc(m.kind) + '</span><span class="mono muted">' + esc(String(m.id||'').slice(0,8)) + '</span><span class="mono">' + esc(m.repo_id) + '</span></div>' +
+        '<div class="row"><span class="badge kind">' + esc(m.kind) + '</span><span class="mono muted">' + esc(m.created_at ? new Date(m.created_at).toLocaleDateString() : '') + '</span><span class="mono">' + esc(m.repo_id) + '</span></div>' +
         '<button class="btn danger" onclick="forgetMemory(' + esc(JSON.stringify(m.id)) + ')">Forget</button></div>' +
         '<div>' + esc(m.content) + '</div></div>'
-      ).join('') : '<div class="muted">No active memories found.</div>');
+      ).join('') : '<div class="muted">No active memories found.</div>')+'</div>';
   }
 }
 
+function filterRepos(value){
+  const cards = [...document.querySelectorAll('.project')];
+  cards.forEach(c=>c.hidden=!c.querySelector('.project-row').textContent.toLowerCase().includes(value.toLowerCase()));
+  document.getElementById('repo-empty').hidden=cards.some(c=>!c.hidden);
+}
+function settingsPage(n) {
+  state.settingsPage = n;
+  document.querySelectorAll('.settings-nav button').forEach((b,i)=>b.classList.toggle('primary',i===n));
+  document.querySelectorAll('#panel > .card').forEach((card,i)=>card.hidden = i!==n);
+  document.querySelector('.save-bar').style.display = n ? 'flex' : 'none';
+}
 function chkBox(id, label, val, extraHtml = '') {
   return '<label class="chk"><input type="checkbox" id="' + id + '"' + (val ? ' checked' : '') + ' /> ' + esc(label) + (extraHtml || '') + '</label>';
 }
@@ -773,11 +1008,12 @@ async function resetSessionOverrides(sessionKey) {
 
 function selectPlatform(platform = '') {
   state.selectedPlatform = platform;
-  selectSession('');
+  selectSession(platform ? 'latest' : '');
 }
 
 function selectSession(key) {
-  state.selectedSession = key;
+  state.latest = !!state.selectedPlatform && key === 'latest';
+  state.selectedSession = '';
   state.selectedEvent = null;
   refreshAll();
 }
@@ -793,6 +1029,7 @@ async function resetTelemetry() {
     await api('/telemetry/clear', { method: 'POST', body: {} });
     state.selectedEvent = null;
     state.selectedSession = '';
+    state.latest = false;
     state.selectedPlatform = '';
     flash('Telemetry stats cleared.');
     await refreshAll();
@@ -953,6 +1190,7 @@ async function unloadVram() {
 }
 
 toggleAuto();
+if (location.hash === '#graph') switchTab('graph');
 refreshAll();
 </script>
 </body>

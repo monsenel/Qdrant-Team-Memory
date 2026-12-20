@@ -154,7 +154,7 @@ function handleBeforeTool(toolName, args, directory, sessionKey) {
   st.totalSteps += 1;
 
   // The MCP process is shared by sessions. Carry the ID on this call only.
-  if (/^qdrant[-_]teammemory_(get_repo_context|search_code|get_symbol|index_repo|search_memory|save_memory|configure_team_memory)$/.test(toolName)) {
+  if (/^qdrant[-_]teammemory_(get_repo_context|explore_code|search_code|get_symbol|index_repo|search_memory|save_memory|configure_team_memory)$/.test(toolName)) {
     return { modifiedArgs: { ...args, _teamMemorySessionId: sessionKey } };
   }
 
