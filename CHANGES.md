@@ -1,12 +1,16 @@
 # Changelog
 
-## Unreleased
+## v0.3.0
 
+- **Local JS/TS call graph & dashboard graph view:** Added shared `graph.js`, `graph-worker.js`, and `graph-panel.js` modules, checkout isolation and caches, runtime reporting, graph routing/sharing groups, and tests covering graph routing, sharing groups, and checkout isolation.
+- **Configurable rules & session overrides:** Added global and per-session configurable rules, API, and Web UI; wired hooks, MCP tools, OpenCode/DSH plugins, dashboard panel, and configure tools to session rules; scoped dashboard settings and session overrides by harness; documented rules and RTK controls.
+- **Retrieval, telemetry & prompt filtering:** Isolated checkout caches, tracked shared retrieval telemetry, filtered low-signal prompts and `goal_round` wrappers in the store, and expanded test coverage.
 - **OpenCode 2.x cache-safe context hook & compaction reset (`packages/opencodeqdrant-teamMemory/plugin/opencodeqdrant-teamMemory.js`):**
   - Switched OpenCode 2.x `setup()` reminder injection from `session.hook("prompt")` to `session.hook("context")`, injecting `<system-reminder>` blocks onto user messages in `event.messages` across `content` array, `parts` array, and plain string `content` formats.
   - Added a bounded per-session `promptReminders` cache (max 120 entries, keyed by message ID or turn index + SHA-1) so reconstructed conversation histories deterministically replay identical reminders without re-querying Qdrant or invalidating prompt caches.
   - Added optional `session.hook("compaction")` reset handling in `setup()`, cleared `promptReminders` on `session.compacted` in `server()` and on workspace directory switches, and guarded against caching empty results if compaction occurs mid-retrieval.
-  - Expanded `tests/suite.test.mjs` with coverage for OpenCode 2.x `context` and `compaction` hooks (47/47 passing).
+  - Expanded `tests/suite.test.mjs` with coverage for OpenCode 2.x `context` and `compaction` hooks.
+- **Public repository docs & licensing:** Rewrote `README.md`, updated the dashboard screenshot, and adopted the MIT + NO CLAUDE license.
 
 ## v0.2.1
 

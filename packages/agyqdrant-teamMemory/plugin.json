@@ -8,7 +8,7 @@
     "Load repo context and active memories for this workspace",
     "Save a structured handoff memory before ending this session"
   ],
-  "version": "0.2.1",
+  "version": "0.3.0",
   "author": {
     "name": "Qdrant Team Memory",
     "url": "https://github.com/pouyaSamie/Qdrant-Team-Memory"
