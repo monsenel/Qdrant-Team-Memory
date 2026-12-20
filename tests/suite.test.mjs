@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -164,7 +165,7 @@ function startMockQdrant() {
         { id: "abc22345", score: 0.08, payload: { kind: "decision", content: "discarded" } },
       ] : [
         { score: 0.99, payload: { file_path: "excluded/secret.js", symbol_name: "excluded" } },
-        { score: 0.88, payload: { file_path: "auth.js", symbol_name: "expireSession", start_line: 12, end_line: 16 } },
+        { score: 0.88, payload: { file_sha1: createHash("sha1").update("auth").digest("hex"), file_path: "auth.js", symbol_name: "expireSession", start_line: 12, end_line: 16 } },
         { score: 0.09, payload: { file_path: "weak.js", symbol_name: "weakMatch" } },
       ];
       return reply(200, { result: { points } });
@@ -629,6 +630,7 @@ describe("Hooks, Telemetry, MCP & DSH Plugin", () => {
     const handlers = new Map();
     const systemPromptSections = [];
 
+    let projectedDirectory;
     const mockCtx = {
       tools: {
         register(def) {
@@ -639,6 +641,7 @@ describe("Hooks, Telemetry, MCP & DSH Plugin", () => {
         },
       },
       inject(services, fn) {
+        if (services.includes("workingDirectory")) fn({workingDirectory:{get:()=>projectedDirectory}});
         if (services.includes("systemPrompt")) {
           fn({
             systemPrompt: {
@@ -659,6 +662,12 @@ describe("Hooks, Telemetry, MCP & DSH Plugin", () => {
     assert.ok(handlers.has("tools/post-execute"));
     assert.ok(handlers.has("agent/pre-step"));
     assert.equal(systemPromptSections.length, 1);
+    const graphTool = registeredTools.find(t => t.name === "team_memory_explore_code");
+    assert.ok(graphTool);
+    assert.deepEqual(graphTool.parameters.required, ["repo_path", "query"]);
+    const guidance = systemPromptSections[0].text();
+    assert.match(guidance, /team_memory_explore_code.*before grep\/find\/read.*wiring\/usage/);
+    assert.match(guidance, /refreshes automatically/);
 
     const guard = registeredGuards[0];
     const postExecute = handlers.get("tools/post-execute");
@@ -820,6 +829,93 @@ describe("Hooks, Telemetry, MCP & DSH Plugin", () => {
       assert.equal(nudged, true);
     } finally {
       saveConfig({ handoffNudgeSteps: prevCfg.handoffNudgeSteps });
+    }
+
+    // One memory delivered via three hosts, including a projected DSH workspace.
+    projectedDirectory = path.join(TMP,"three-hosts");
+    fs.mkdirSync(projectedDirectory);
+    addPolicyRule(projectedDirectory,false);
+    const cfg = loadConfig();
+    const repoPath = projectedDirectory;
+    const sessionId = "sharing-fixture";
+    await saveMemory({repoPath,content:"Keep the local graph optional",kind:"decision"},cfg,{platform:"codex",sessionId});
+    for (const platform of ["codex","antigravity","codex"]) {
+      await getRepoContext(repoPath,cfg,{platform,sessionId,autoIndex:false});
+    }
+    const entered = await preStep({agent:{session:{id:sessionId}},step:1},
+      async () => ({kind:"enter", messages:[humanMsg]}));
+    assert.ok(entered.messages.some(m => m.source?.form === "brief" && m.content[0].text.includes("local graph optional")));
+    const report = readTelemetry({sessionId}).summary;
+    assert.equal(report.trackableRecalls,4);
+    assert.equal(report.untrackableRecalls,0);
+    assert.deepEqual(report.sharingPlatforms,["codex","antigravity","dsh"]);
+    assert.deepEqual(report.memoryPlatformGroups,[{platforms:report.sharingPlatforms,count:1}]);
+    assert.equal(report.crossPlatformMemories,1);
+
+    for (const [prompt, expected] of [
+      ["Review the uncommitted change", true],
+      ["Do we use graph search in this repo?", true],
+      ["Where is exploreCode wired?", true],
+      ["Review README", false],
+    ]) {
+      const msg = { role:"user", content:prompt };
+      const step = await preStep({agent:{session:{id:sessionId}},step:1,messages:[msg]},
+        async () => ({kind:"enter",messages:[msg]}));
+      assert.equal(step.messages.some(m => m.source?.form === "graph-route"),expected);
+    }
+
+    // Once-per-session non-blocking graph-nudge after grep/read in an allowlisted checkout
+    const markerDir = path.join(CACHE_DIR, "graph-runtime", "node_modules", "typescript", "lib");
+    const markerFile = path.join(markerDir, "typescript.js");
+    const hadMarker = fs.existsSync(markerFile);
+    if (!hadMarker) {
+      fs.mkdirSync(markerDir, { recursive: true });
+      fs.writeFileSync(markerFile, "");
+    }
+    try {
+      const nudgeSession = "graph-nudge-fixture";
+      const plainMsg = { role: "user", content: "Check the implementation" };
+      await postExecute(
+        { name: "grep", arguments: { pattern: "target" }, agent: { session: { id: nudgeSession } } },
+        { content: [] },
+        async () => ({ kind: "accept", content: [] })
+      );
+      const nudged = await preStep(
+        { agent: { session: { id: nudgeSession } }, step: 2, messages: [plainMsg] },
+        async () => ({ kind: "enter", messages: [plainMsg] })
+      );
+      assert.equal(nudged.messages.filter(m => m.source?.form === "graph-nudge").length, 1);
+
+      await postExecute(
+        { name: "grep", arguments: { pattern: "other" }, agent: { session: { id: nudgeSession } } },
+        { content: [] },
+        async () => ({ kind: "accept", content: [] })
+      );
+      const second = await preStep(
+        { agent: { session: { id: nudgeSession } }, step: 3, messages: [plainMsg] },
+        async () => ({ kind: "enter", messages: [plainMsg] })
+      );
+      assert.equal(second.messages.some(m => m.source?.form === "graph-nudge"), false);
+
+      // Suppressed when explore_code was already used in the session
+      const usedSession = "graph-used-fixture";
+      await postExecute(
+        { name: "team_memory_explore_code", arguments: { repo_path: repoPath, query: "target" }, agent: { session: { id: usedSession } } },
+        { content: [] },
+        async () => ({ kind: "accept", content: [] })
+      );
+      await postExecute(
+        { name: "grep", arguments: { pattern: "target" }, agent: { session: { id: usedSession } } },
+        { content: [] },
+        async () => ({ kind: "accept", content: [] })
+      );
+      const suppressed = await preStep(
+        { agent: { session: { id: usedSession } }, step: 2, messages: [plainMsg] },
+        async () => ({ kind: "enter", messages: [plainMsg] })
+      );
+      assert.equal(suppressed.messages.some(m => m.source?.form === "graph-nudge"), false);
+    } finally {
+      if (!hadMarker) fs.rmSync(path.join(CACHE_DIR, "graph-runtime"), { recursive: true, force: true });
     }
 
     // 7. Compact tool JSON render (no pretty-print whitespace)
@@ -1009,7 +1105,7 @@ describe("Hooks, Telemetry, MCP & DSH Plugin", () => {
                   {
                     id: "h1",
                     score: 0.72,
-                    payload: { file_path: "big_agy.js", symbol_name: "agyFn0", start_line: 1, end_line: 5 },
+                    payload: { file_sha1: createHash("sha1").update(fs.readFileSync(bigFile)).digest("hex"), file_path: "big_agy.js", symbol_name: "agyFn0", start_line: 1, end_line: 5 },
                   },
                 ],
               },
@@ -1111,13 +1207,18 @@ describe("Hooks, Telemetry, MCP & DSH Plugin", () => {
     assert.equal(ndjson.status, 0);
     const msgs = ndjson.stdout.trim().split("\n").map((l) => JSON.parse(l));
     assert.equal(msgs.length, 2);
-    assert.equal(msgs[1].result.tools.length, 7);
+    assert.equal(msgs[1].result.tools.length, 8);
+    assert.ok(msgs[1].result.tools.some(t => t.name === "explore_code"));
 
     const lsp = spawnSync(process.execPath, [path.join(CODEX_ROOT, "bin", "mcp-server.mjs")], {
       input: `Content-Length: ${Buffer.byteLength(req1, "utf8")}\r\n\r\n${req1}`,
       encoding: "utf8",
       env: { ...process.env, CODEX_TM_NO_UI_SERVER: "1", QDRANT_TEAM_MEMORY_CONFIG_DIR: CFG_DIR, QDRANT_TEAM_MEMORY_CACHE_DIR: CACHE_DIR },
     });
+    const rules = fs.readFileSync(path.join(AGY_ROOT, "rules/AGENTS.md"), "utf8");
+    assert.match(rules, /explore_code.*before.*grep.*wiring\/usage/);
+    const config = JSON.parse(fs.readFileSync(path.join(AGY_ROOT, "mcp_config.json"), "utf8"));
+    assert.equal(config.mcpServers.qdrant.tools.explore_code.eager, true);
     assert.equal(lsp.status, 0);
     assert.ok(lsp.stdout.startsWith("Content-Length:"));
   });
@@ -1127,6 +1228,7 @@ describe("Hooks, Telemetry, MCP & DSH Plugin", () => {
     const { explorationQuery } = await import(path.join(OPENCODE_ROOT, "core/retrieval.js"));
     const dir = path.join(TMP, "oc-context");
     fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, "auth.js"), "auth");
     addPolicyRule(dir);
     addPolicyRule(path.join(dir, "excluded"), true);
     const cfg = loadConfig();
@@ -1320,7 +1422,8 @@ describe("Hooks, Telemetry, MCP & DSH Plugin", () => {
     });
     assert.equal(ocMcp.status, 0);
     const msgs = ocMcp.stdout.trim().split("\n").map((l) => JSON.parse(l));
-    assert.equal(msgs[1].result.tools.length, 7);
+    assert.equal(msgs[1].result.tools.length, 8);
+    assert.ok(msgs[1].result.tools.some(t => t.name === "explore_code"));
 
     // Verify OpenCode server({ directory }) hooks: bash guard, embedded compression, chat.message brief
     const srv = await ocPlugin.server({ directory: ocDir });
@@ -1515,7 +1618,8 @@ describe("Hooks, Telemetry, MCP & DSH Plugin", () => {
     });
     assert.equal(zMcp.status, 0);
     const msgs = zMcp.stdout.trim().split("\n").map((l) => JSON.parse(l));
-    assert.equal(msgs[1].result.tools.length, 7);
+    assert.equal(msgs[1].result.tools.length, 8);
+    assert.ok(msgs[1].result.tools.some(t => t.name === "explore_code"));
 
     // 3. ZCode PreToolUse Read Guard emits strict hookSpecificOutput (no extra top-level keys)
     const zRepo = path.join(TMP, "zcode-repo");

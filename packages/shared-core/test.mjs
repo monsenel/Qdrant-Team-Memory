@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
@@ -191,10 +192,12 @@ test("live Qdrant end-to-end index, search, memory, and purge on temporary colle
     );
     assert.equal(saved.kind, "decision");
 
-    const mHits = await searchMemory({ repoPath: repo, query: "idempotency key", topK: 3 }, cfg);
+    const mHits = await searchMemory({ repoPath: repo, query: "idempotency key", topK: 3 }, cfg, { platform: "codex" });
     assert.ok(mHits.results.some((m) => m.id === saved.id));
 
-    const ctx = await getRepoContext(repo, cfg);
+    assert.equal(readTelemetry().summary.crossPlatformMemories, 0);
+    const ctx = await getRepoContext(repo, cfg, {platform:"opencode"});
+    assert.equal(readTelemetry().summary.crossPlatformMemories, 1);
     assert.ok(ctx.repo_map.includes("submitOrder"));
     assert.equal(ctx.memories.length, 1);
 
@@ -633,6 +636,7 @@ test("Codex logs emitted context bytes and limits briefs and repeated hints", as
   fs.mkdirSync(ws);
   addPolicyRule(ws, false);
   let memories = [];
+  fs.writeFileSync(path.join(ws, "orders.ts"), "orders");
   let startLine = 2;
   let unavailable = false;
   const server = http.createServer((req, res) => {
@@ -645,8 +649,8 @@ test("Codex logs emitted context bytes and limits briefs and repeated hints", as
       result = {
         points: [
           { score: 0.99, payload: { file_path: "x".repeat(320), symbol_name: "skip" } },
-          { score: 0.91, payload: { file_path: "orders.ts", symbol_name: "submit", start_line: startLine } },
-          { score: 0.87, payload: { file_path: "orders.ts", symbol_name: "cancel" } },
+          { score: 0.91, payload: { file_sha1: createHash("sha1").update("orders").digest("hex"), file_path: "orders.ts", symbol_name: "submit", start_line: startLine } },
+          { score: 0.87, payload: { file_sha1: createHash("sha1").update("orders").digest("hex"), file_path: "orders.ts", symbol_name: "cancel" } },
           { score: 0.3, payload: { file_path: "other.ts", symbol_name: "unrelated" } },
         ],
       };
@@ -1235,10 +1239,10 @@ test("searchCode applies capped lexical re-ranking above dense floor without exc
           JSON.stringify({
             result: {
               points: [
-                { id: "1", score: 0.55, payload: { file_path: "src/a.js", symbol_name: "otherHelper", start_line: 1, end_line: 10 } },
-                { id: "2", score: 0.45, payload: { file_path: "src/compressor.js", symbol_name: "extractBashReadTarget", start_line: 10, end_line: 30 } },
-                { id: "3", score: 0.25, payload: { file_path: "src/legacy.js", symbol_name: "extractBashReadTarget", start_line: 1, end_line: 5 } },
-                { id: "4", score: 0.95, payload: { file_path: "src/extractBashReadTarget.js", symbol_name: "extractBashReadTarget", start_line: 1, end_line: 5 } },
+                { id: "1", score: 0.55, payload: { file_sha1: createHash("sha1").update("a.js").digest("hex"), file_path: "src/a.js", symbol_name: "otherHelper", start_line: 1, end_line: 10 } },
+                { id: "2", score: 0.45, payload: { file_sha1: createHash("sha1").update("compressor.js").digest("hex"), file_path: "src/compressor.js", symbol_name: "extractBashReadTarget", start_line: 10, end_line: 30 } },
+                { id: "3", score: 0.25, payload: { file_sha1: createHash("sha1").update("legacy.js").digest("hex"), file_path: "src/legacy.js", symbol_name: "extractBashReadTarget", start_line: 1, end_line: 5 } },
+                { id: "4", score: 0.95, payload: { file_sha1: createHash("sha1").update("extractBashReadTarget.js").digest("hex"), file_path: "src/extractBashReadTarget.js", symbol_name: "extractBashReadTarget", start_line: 1, end_line: 5 } },
               ],
             },
           })
@@ -1253,6 +1257,11 @@ test("searchCode applies capped lexical re-ranking above dense floor without exc
   const port = server.address().port;
   const repo = path.join(env.tmp, "repo");
   fs.mkdirSync(repo, { recursive: true });
+  addPolicyRule(repo);
+  fs.mkdirSync(path.join(repo, "src"));
+  for (const file of ["a.js", "compressor.js", "legacy.js", "extractBashReadTarget.js"]) {
+    fs.writeFileSync(path.join(repo, "src", file), file);
+  }
   const cfg = saveConfig({ qdrantUrl: `http://127.0.0.1:${port}`, embedProvider: "builtin" });
 
   try {
@@ -1413,7 +1422,7 @@ test("telemetry tracks emitted context overhead, inputTokens, cachedTokens, and 
     assert.ok(uiHtml.includes("Reads Blocked"));
     const script = uiHtml.split("<script>")[1].split("</script>")[0];
     const render = new Function("document", "tel", script.slice(0, script.lastIndexOf("toggleAuto();")) +
-      "state.overview = {}; state.telemetry = tel; state.selectedSession = tel.currentSession?.key || ''; renderPanel();");
+      "state.tab='live'; state.overview = {}; state.telemetry = tel; state.selectedSession = tel.currentSession?.key || ''; renderPanel();");
     function dashboard(tel) {
       const panel = {};
       render({ getElementById: () => panel }, tel);
@@ -1484,10 +1493,11 @@ test("platform reports recover local usage, suppress empty groups and keep uncov
     const script = renderConfigUiHtml().split("<script>")[1].split("</script>")[0];
     const panel = {};
     new Function("document", "tel", script.slice(0, script.lastIndexOf("toggleAuto();")) +
-      "state.overview={};state.telemetry=tel;state.selectedPlatform='codex';renderPanel();")({ getElementById: () => panel }, partial);
-    const nav = panel.innerHTML.split('class="savings-hero"')[0];
+      "state.tab='live';state.overview={};state.telemetry=tel;state.selectedPlatform='codex';renderPanel();")({ getElementById: () => panel }, partial);
+    const nav = panel.innerHTML.split('class="metric-strip"')[0];
     assert.match(nav, /Platform total/);
-    assert.match(nav, /codex:uncovered/);
+    assert.match(nav, /Latest session/);
+    assert.doesNotMatch(nav, /codex:uncovered/);
     assert.doesNotMatch(nav, /codex:mcp|unknown|antigravity:|>0 net/);
     assert.match(panel.innerHTML, /1 of 2 sessions.*10[.]0%/);
     process.env.QDRANT_TM_DISABLE_HOST_DB = "1";
@@ -1890,4 +1900,342 @@ test("per-harness config and lockedPlatform HTTP API enforce strict harness isol
     await new Promise((r) => server.close(r));
     env.cleanup();
   }
+});
+
+test("two repos same origin: independent indexing, shared memory, canonicalPaths preference", async () => {
+  const qCheck = await qdrantHealth(loadConfig());
+  if (!qCheck.ok) return;
+
+  const env = withTempEnv();
+  const suffix = `${Date.now()}_${Math.floor(Math.random() * 100000)}`;
+  const codeCol = `test_two_repo_code_${suffix}`;
+  const memCol = `test_two_repo_mem_${suffix}`;
+
+  let cfg;
+  try {
+    cfg = saveConfig({
+      qdrantUrl: "http://127.0.0.1:6333",
+      codeCollection: codeCol,
+      memoryCollection: memCol,
+      embedProvider: "builtin",
+      embedDim: 128,
+    });
+
+    const { execFileSync: exec } = await import("node:child_process");
+
+    const repoA = path.join(env.tmp, "repoA");
+    const repoB = path.join(env.tmp, "repoB");
+    const sharedContent = [
+      "export function alpha() { return 'alpha-original'; }",
+      "",
+      "export function beta() { return 'beta-original'; }",
+      "",
+    ].join("\n");
+
+    for (const repo of [repoA, repoB]) {
+      fs.mkdirSync(repo);
+      exec("git", ["init", "-q"], { cwd: repo });
+      exec("git", ["remote", "add", "origin", "https://example.org/team/shop.git"], { cwd: repo });
+      fs.writeFileSync(path.join(repo, "shared.ts"), sharedContent);
+    }
+    addPolicyRule(env.tmp, false);
+
+    // Index both repos
+    const idxA = await indexRepo(repoA, cfg);
+    assert.ok(idxA.files_indexed >= 1, "repoA should have indexed at least one file");
+
+    const idxB = await indexRepo(repoB, cfg);
+    assert.ok(idxB.files_indexed >= 1, "repoB should have indexed at least one file");
+
+    // Edit repoA: replace alpha with gamma
+    fs.writeFileSync(
+      path.join(repoA, "shared.ts"),
+      [
+        "export function gamma() { return 'gamma-new'; }",
+        "",
+        "export function beta() { return 'beta-original'; }",
+        "",
+      ].join("\n")
+    );
+
+    assert.deepEqual((await searchCode(repoA, "alpha", 5, cfg)).results, []);
+    const idxA2 = await indexRepo(repoA, cfg);
+    assert.ok(idxA2.files_indexed >= 1, "repoA re-index should process changed file");
+    const names = async repo => (await searchCode(repo, "alpha", 5, cfg)).results.map(r => r.symbol_name).sort();
+    assert.deepEqual(await names(repoA), ["beta", "gamma"]);
+    assert.deepEqual(await names(repoB), ["alpha", "beta"]);
+    fs.unlinkSync(path.join(repoA, "shared.ts"));
+    const { indexFile } = await import("./store.js");
+    await indexFile(repoA, "shared.ts", cfg);
+    assert.deepEqual(await names(repoB), ["alpha", "beta"]);
+
+    // Shared memory: save from repoA, retrieve from repoB
+    const mem = await saveMemory(
+      { repoPath: repoA, content: "Shared architectural decision for cross-repo sync", kind: "decision" },
+      cfg
+    );
+    assert.ok(mem.id, "memory should have an id");
+
+    const memHitsFromB = await searchMemory({ repoPath: repoB, query: "cross-repo sync", topK: 5 }, cfg);
+    assert.ok(
+      Array.isArray(memHitsFromB.results) && memHitsFromB.results.some((m) => m.id === mem.id),
+      "repoB should retrieve shared memory saved from repoA"
+    );
+
+    // Add duplicate copies of shared.ts in repoB under different paths
+    const dupDir1 = path.join(repoB, "lib");
+    fs.mkdirSync(dupDir1);
+    fs.writeFileSync(path.join(dupDir1, "shared.ts"), sharedContent);
+    // Re-index repoB with duplicates
+    await indexRepo(repoB, cfg);
+
+    // Test canonicalPaths preference: prefer the root-level file
+    const cfgCanonical = { ...cfg, retrieval: { canonicalPaths: ["shared.ts"] } };
+    const hitsCanonical = await searchCode(repoB, "alpha", 10, cfgCanonical);
+    assert.deepEqual(hitsCanonical.results.map(r => r.file_path), ["shared.ts", "shared.ts"]);
+    const explicit = await searchCode(repoB, "lib/shared.ts alpha", 10, cfgCanonical);
+    assert.deepEqual(explicit.results.map(r => r.file_path), ["lib/shared.ts", "lib/shared.ts"]);
+  } finally {
+    // Cleanup: delete collections even on errors
+    try { await deleteCollection(cfg, codeCol); } catch (_) {}
+    try { await deleteCollection(cfg, memCol); } catch (_) {}
+    env.cleanup();
+  }
+});
+
+test("graph resolves imported, forward, recursive and callback calls without Qdrant", async t => {
+  const { graphQuery, exploreCode } = await import("./graph.js");
+  const { getCacheDir } = await import("./config.js");
+  const runtime = path.join(getCacheDir(), "graph-runtime");
+  if (!fs.existsSync(path.join(runtime, "node_modules/typescript/lib/typescript.js"))) {
+    return t.skip("Optional local TypeScript graph runtime unavailable");
+  }
+  const env = withTempEnv();
+  try {
+    fs.mkdirSync(env.cacheDir, {recursive:true});
+    fs.symlinkSync(runtime, path.join(env.cacheDir, "graph-runtime"), "dir");
+    const repo = path.join(env.tmp, "fixture");
+    fs.mkdirSync(repo);
+    const args = {repo_path:repo, query:"target"};
+    await assert.rejects(graphQuery(args), /allowlisted/);
+    addPolicyRule(repo);
+    fs.writeFileSync(path.join(repo, "a.ts"), 'import {target as t} from "./b";\nexport function run(){t();later();}\nfunction later(){[0].map(()=>t())}');
+    const file = path.join(repo, "b.ts");
+    fs.writeFileSync(file, "export function target(){target()}");
+    const data = await graphQuery(args, true);
+    assert.equal(data.focus.file,"b.ts");
+    assert.deepEqual(data.callers.map(n=>n.name).sort(), ["later › callback","run","target"]);
+    assert.equal(data.impact,2);
+    assert.match(data.source,/function target/);
+    const agent = await graphQuery({...args,query:"run"});
+    assert.match(agent.source, /2: .*function run/);
+    assert.deepEqual(agent.callees.map(n=>n.name).sort(),["later","target"]);
+    const phrase = await graphQuery({...args,query:"do we use target"});
+    assert.equal(phrase.focus.name,"target");
+    assert.equal(phrase.focus.file,"b.ts");
+    const panelFile = path.join(repo,"target-panel.ts");
+    fs.writeFileSync(panelFile, "export function run(){}");
+    const ranked = await graphQuery({...args,query:"target search"});
+    assert.equal(ranked.focus.name,"target");
+    assert.equal(ranked.focus.file,"b.ts");
+    fs.unlinkSync(panelFile);
+    const byFile = await graphQuery({...args,query:"b.ts"});
+    assert.equal(byFile.focus.file,"b.ts");
+    const longFile = path.join(repo,"long.ts");
+    fs.writeFileSync(longFile, ["export function bigFn() {", ...Array.from({length:70},(_,i)=>`  const v${i} = ${i};`), "}"].join("\n"));
+    const longRes = await graphQuery({...args,query:"bigFn"});
+    assert.equal(longRes.sourceTruncated,true);
+    assert.equal(longRes.source.split("\n").length,60);
+    assert.match(longRes.source, /^1: export function bigFn/);
+    fs.unlinkSync(longFile);
+    const meta = {platform:"codex",sessionId:"fixture-session"};
+    assert.equal(readTelemetry().summary.graphSearches,0);
+    await exploreCode(args,meta);
+    await exploreCode({...args,query:"run"},meta);
+    await exploreCode({...args,query:"missing"},meta);
+    const usage = readTelemetry({sessionId:"codex:fixture-session"});
+    assert.equal(usage.summary.graphSearches,2);
+    assert.equal(usage.summary.graphAttempts,3);
+    assert.deepEqual(usage.summary.graphPlatforms,["codex"]);
+    assert.equal(usage.summary.graphReadsSavedEst,2);
+    assert.equal(usage.summary.tokensSavedEst,0);
+    assert.equal(usage.platforms[0].platform,"codex");
+    assert.ok(!JSON.stringify(usage.recentEvents).includes("a.ts"));
+    fs.writeFileSync(path.join(repo,"a.ts"),"export function run(){}");
+    const refreshed = await exploreCode(args,meta);
+    assert.equal(readTelemetry().summary.graphSearches,3);
+    assert.deepEqual(refreshed.callers.map(n=>n.name),["target"]);
+    assert.equal(refreshed.impact,0);
+    fs.utimesSync(file,1,1);
+    assert.equal((await graphQuery(args)).focus.name,"target");
+    const added = path.join(repo,"added.ts");
+    fs.writeFileSync(added,'import {target} from "./b"; export function newlyAdded(){target()}');
+    const [a,b] = await Promise.all([graphQuery(args),graphQuery(args)]);
+    assert.equal(a.built,b.built);
+    assert.ok(a.callers.some(n=>n.name==="newlyAdded"));
+    assert.deepEqual(await graphQuery({...args,action:"watch",built:a.built},true),{unchanged:true});
+    fs.unlinkSync(added);
+    const after = await graphQuery({...args,id:a.focus.id,built:a.built,symbol:"target",sourceFile:"b.ts"},true);
+    assert.equal(after.focus.name,"target");
+    assert.deepEqual(after.callers.map(n=>n.name),["target"]);
+  } finally { env.cleanup(); }
+});
+
+test("overview shows savings and context cost without session diagnostics", () => {
+  const script = renderConfigUiHtml().split("<script>")[1].split("</script>")[0];
+  const panel = {};
+  const run = new Function("document","tel",script.slice(0,script.lastIndexOf("toggleAuto();")) +
+    "state.overview={};state.telemetry=tel;renderPanel();");
+  const view = tel => {
+    run({getElementById:()=>panel},tel);
+    assert.doesNotMatch(panel.innerHTML,/Latency|Reset Stats|Operation Breakdown|Reads Blocked/);
+    return panel.innerHTML;
+  };
+  assert.match(view({summary:{netTokensSavedEst:85,tokensSavedEst:100,emittedContextTokensEst:15},
+    savingsBreakdown:[{key:"rtk",tokens:100}]}),/85[\s\S]+100[\s\S]+15[\s\S]+Command compression[\s\S]+100.0%/);
+  assert.match(view({summary:{netTokensSavedEst:-20,emittedContextTokensEst:20}}),/extra tokens used/);
+  assert.match(view({}),/Savings will appear/);
+});
+
+test("overview counts successful memory deliveries and unique graph files in the selected scope", () => {
+  const env = withTempEnv();
+  try {
+    const base = {platform:"codex",sessionId:"first",repoId:"shop"};
+    for (const [event,detail] of [
+      ["session_start","3 memories loaded"],["get_repo_context","1 memories"],
+      ["search_memory",'4 hits for "preferences"'],["memory_hints","prompt · 2 results"],
+      ["session_start","0 memories loaded"],["get_repo_context","0 memories"],
+      ["search_memory",'0 hits for "7 hits"'],["save_memory","3 memories"],
+      ["auto_search_memory","5 hits"],["memory_hints","prompt · 0 results"]
+    ]) recordEvent({...base,event,detail});
+    recordEvent({...base,event:"search_memory",detail:"2 hits",ok:false});
+    const graph = {...base,event:"graph_search",graphFiles:["one","one","two"]};
+    recordEvent(graph);
+    recordEvent({...graph,repoId:"other"});
+    recordEvent({...graph,sessionId:"second"});
+    recordEvent({...graph,platform:"opencode"});
+    recordEvent({...graph,graphFiles:["failed"],ok:false});
+    assert.equal(readTelemetry().summary.sharedMemoryUses,4);
+    assert.equal(readTelemetry().summary.graphReadsSavedEst,8);
+    assert.equal(readTelemetry({platform:"codex"}).summary.graphReadsSavedEst,6);
+    assert.equal(readTelemetry({sessionId:"codex:first"}).summary.graphReadsSavedEst,4);
+    assert.equal(readTelemetry({platform:"opencode"}).summary.sharedMemoryUses,0);
+  } finally {env.cleanup();}
+});
+
+test("memory reuse counts distinct delivered records across real platforms within a repository", () => {
+  const env = withTempEnv();
+  try {
+    const base = {repoId:"shop",sessionId:"alpha",platform:"codex",event:"search_memory"};
+    recordEvent({...base,detail:"1 hits for older telemetry"});
+    assert.equal(readTelemetry().summary.crossPlatformMemories,null);
+    const memoryIds = ["11111111-one","11111111-two"];
+    recordEvent({...base,memoryIds});
+    recordEvent({...base,memoryIds});
+    recordEvent({...base,platform:"unknown",memoryIds});
+    recordEvent({...base,platform:"dsh",memoryIds,ok:false});
+    recordEvent({...base,platform:"opencode",repoId:"elsewhere",memoryIds});
+    assert.equal(readTelemetry().summary.crossPlatformMemories,0);
+    recordEvent({...base,platform:"opencode",memoryIds:[memoryIds[0]],event:"memory_hints"});
+    recordEvent({...base,platform:"zcode",memoryIds:[memoryIds[0]],event:"session_start"});
+    const report = readTelemetry({platform:"codex",sessionId:"codex:alpha"});
+    assert.equal(report.summary.crossPlatformMemories,1);
+    assert.equal(report.summary.sharedMemoryUses,3);
+    assert.deepEqual(report.summary.memoryPlatformGroups, [
+      {platforms:["codex","opencode","zcode"],count:1}
+    ]);
+    recordEvent({...base,platform:"antigravity",memoryIds:[memoryIds[1]]});
+    const mixed = readTelemetry({platform:"codex"}).summary;
+    assert.equal(mixed.crossPlatformMemories,2);
+    assert.equal(mixed.memoryPlatformGroups.length,2);
+    assert.deepEqual(readTelemetry({platform:"antigravity"}).summary.memoryPlatformGroups,
+      [{platforms:["codex","antigravity"],count:1}]);
+    assert.ok(!JSON.stringify(report).includes("memoryKeys"));
+    assert.ok(!fs.readFileSync(path.join(env.cacheDir,"telemetry.jsonl"),"utf8").includes(memoryIds[0]));
+  } finally {env.cleanup();}
+});
+
+test("session scope follows the latest real session and hides opaque IDs", async () => {
+  const { sessionPicker } = await import("./savings-home.js");
+  const env = withTempEnv();
+  try {
+    const platform = "codex";
+    const event = { platform, event:"rtk_compress",tokensSavedEst:10 };
+    recordEvent({...event,sessionId:"opaque-old"});
+    await new Promise(resolve=>setTimeout(resolve,5));
+    recordEvent({...event,sessionId:"opaque-new",tokensSavedEst:20});
+    recordEvent({...event,sessionId:"mcp"});
+    recordEvent({...event,sessionId:"default"});
+    recordEvent({...event,sessionId:"unrelated",platform:"opencode"});
+    const latest = readTelemetry({platform,latest:true});
+    assert.equal(latest.currentSession.sessionId,"opaque-new");
+    assert.equal(latest.summary.netTokensSavedEst,20);
+    assert.equal(readTelemetry({platform}).summary.netTokensSavedEst,50);
+    const all = sessionPicker(readTelemetry(),{},String);
+    assert.match(all,/disabled/);
+    assert.doesNotMatch(all,/Latest session|opaque/);
+    const filtered = sessionPicker(latest,{selectedPlatform:platform,latest:true},String);
+    assert.match(filtered,/selected>Latest session/);
+    assert.doesNotMatch(filtered,/opaque|disabled/);
+  } finally {env.cleanup();}
+});
+
+test("overview names the platforms that recalled the same memories", async () => {
+  const {savingsHome} = await import("./savings-home.js");
+  const view = (count, groups) => savingsHome({summary:{
+    sharedMemoryUses:120, crossPlatformMemories:count, memoryPlatformGroups:groups
+  }}, {}, String, n=>String(n||0));
+  const pair = {platforms:["codex","antigravity"],count:2};
+  assert.match(view(2,[pair]),/All platforms · All repositories[\s\S]*Codex and Antigravity/);
+  assert.match(view(2,[pair]),/120 recalls/);
+  assert.match(view(2,[pair]),/>2<\/b> memories reused across platforms/);
+  const other = {platforms:["codex","opencode"],count:1};
+  assert.match(view(3,[pair,other]),/3<\/b> memories reused across platforms[\s\S]*Codex and OpenCode/);
+  assert.match(view(0,[]),/No memories recalled on multiple platforms/);
+  assert.match(view(null,[]),/New recalls/);
+});
+
+test("runtime status detects a changed plugin and reports only the requested platform", async () => {
+  const env = withTempEnv();
+  try {
+    const {registerRuntime,runtimeStatus} = await import("./runtime.js");
+    const {pathToFileURL} = await import("node:url");
+    const entry = path.join(env.tmp,"index.js");
+    fs.mkdirSync(path.join(env.tmp,"core"));
+    for (const name of ["runtime","store","graph","telemetry"]) {
+      fs.writeFileSync(path.join(env.tmp,"core",name+".js"),"");
+    }
+    fs.writeFileSync(path.join(env.tmp,"package.json"),JSON.stringify({version:"1.2.3"}));
+    fs.writeFileSync(entry,"// initial");
+    registerRuntime("dsh",pathToFileURL(entry),[{name:"team_memory_explore_code"}]);
+    assert.deepEqual(runtimeStatus("codex"),[]);
+    const [live] = runtimeStatus("dsh");
+    assert.equal(live.version,"1.2.3");
+    assert.equal(live.graph,true);
+    assert.equal(live.restart,false);
+    fs.appendFileSync(entry," updated");
+    assert.equal(runtimeStatus("dsh")[0].restart,true);
+  } finally { env.cleanup(); }
+});
+
+test("historical recalls stay visible without inventing shared identities", async () => {
+  const env = withTempEnv();
+  try {
+    const {savingsHome} = await import("./savings-home.js");
+    recordEvent({platform:"dsh",sessionId:"x",event:"get_repo_context",detail:"2 memories"});
+    const report = readTelemetry({platform:"dsh",latest:true});
+    assert.equal(report.summary.untrackableRecalls,1);
+    assert.equal(report.summary.trackableRecalls,0);
+    assert.equal(report.summary.crossPlatformMemories,null);
+    const view = savingsHome(report,{selectedPlatform:"dsh",latest:true},String,String);
+    assert.match(view,/DeepSeek · Latest session · All repositories/);
+    assert.match(view,/1 recall lacks tracking data/);
+  } finally {env.cleanup();}
+});
+
+test("truncated briefs never credit another memory with the same display prefix", async () => {
+  const {deliveredMemoryIds} = await import("./store.js");
+  const memories = ["12345678-one","12345678-two"].map(id=>({id,kind:"decision"}));
+  const brief = "repo\nActive memories:\n- [decision] (12345678) first\n- [decision] (12345678) ";
+  assert.deepEqual(deliveredMemoryIds(brief, memories),[memories[0].id]);
 });
