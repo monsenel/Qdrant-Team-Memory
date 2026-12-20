@@ -29,7 +29,7 @@ To configure manually, merge the following property into `~/.config/qdrant-team-
 
 **Verify it** by asking about an indexed symbol or a saved decision. In **Live Session**, look for `auto_search_memory` and `auto_search_code` attempts, then `memory_hints` and `code_hints` for delivered results. Automatic hints add context overhead and receive no estimated savings credit. Explicit MCP calls have their own events.
 
-In OpenCode Code Mode, the model may see the server with “7 tools, none shown.” Ask it to use `execute` with `return await search("get_repo_context")`, then call the exact path returned by discovery. This also works with `get_symbol`, `search_memory` and `search_code`.
+In OpenCode Code Mode, the model may see the server with “8 tools, none shown.” Ask it to use `execute` with `return await search("get_repo_context")`, then call the exact path returned by discovery. This also works with `explore_code`, `get_symbol`, `search_memory` and `search_code`.
 
 ## Local benchmark
 

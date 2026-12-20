@@ -61,6 +61,7 @@ The **`Live Session`** tab (auto-refreshes every 5s) shows estimated token savin
 
 ### MCP Tools (`agyqdrant-teamMemory_qdrant`)
 - `get_repo_context` — Repo map + git branch/recent commits + top 5 active memories
+- `explore_code` — Trace a changed JS/TS function after reviewing the diff. Supply `repo_path` and one symbol as `query`. See [local graph setup](../../README.md#explore-a-local-call-graph).
 - `search_code` — Semantic AST symbol search returning file + line ranges
 - `get_symbol` — Compact `## Symbols` outline or numbered symbol slice
 - `index_repo` — Incremental SHA-1 repo indexer (respects `allow.txt`)

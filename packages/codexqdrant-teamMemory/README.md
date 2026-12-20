@@ -73,7 +73,7 @@ Switch to **`Live Session`** (`5s` auto-refresh) to monitor your Codex threads i
 ## Hooks, Skills & MCP Tools
 
 ### MCP Tools (`codexqdrant_teammemory`)
-- `get_repo_context` / `search_code` / `get_symbol` / `index_repo`
+- `get_repo_context` / `explore_code` / `search_code` / `get_symbol` / `index_repo`
 - `search_memory` / `save_memory` (`decision`, `gotcha`, `rejected_approach`, `handoff`, `architecture`)
 - `configure_team_memory`
 

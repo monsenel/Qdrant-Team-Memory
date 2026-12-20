@@ -73,6 +73,7 @@ The **Live Session** tab auto-refreshes every **5 seconds** and tracks telemetry
 | Tool | Purpose |
 |---|---|
 | `team_memory_get_repo_context` | Compact repo map, git branch/recent commits, and up to 5 active memories |
+| `team_memory_explore_code` | Trace JS/TS callers and callees during reviews. Supply `repo_path` and one symbol as `query`. See [local graph setup](../../README.md#explore-a-local-call-graph). |
 | `team_memory_search_code` | Semantic AST symbol search returning file paths, symbol names, and line ranges |
 | `team_memory_get_symbol` | Returns a file's compact `## Symbols` outline or a single symbol's numbered lines |
 | `team_memory_index_repo` | Incremental SHA-1 diff indexing into Qdrant (respects `allow.txt`) |
