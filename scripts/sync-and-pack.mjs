@@ -109,7 +109,7 @@ function packDistArchives() {
     const folder = path.basename(DSH_SRC);
     const wrapper = path.join(stage, folder);
     fs.mkdirSync(wrapper);
-    for (const entry of ["README.md", "INSTALL_EN.md", "INSTALL_FA.md"]) {
+    for (const entry of ["LICENSE", "README.md", "INSTALL_EN.md", "INSTALL_FA.md"]) {
       fs.copyFileSync(path.join(DSH_SRC, entry), path.join(wrapper, entry));
     }
     fs.copyFileSync(DSH_TGZ, path.join(wrapper, path.basename(DSH_TGZ)));
