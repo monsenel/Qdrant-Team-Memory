@@ -10,6 +10,7 @@ import {
   shouldRunHook,
   touchActiveSession,
 } from "../core/config.js";
+import { isGraphRuntimeReady } from "../core/graph.js";
 import {
   formatSessionBrief, deliveredMemoryIds,
   getRepoContext,
@@ -80,15 +81,29 @@ async function main() {
   let brief = "";
   try {
     const ctxData = await Promise.race([
-      getRepoContext(repoRoot, cfg, { platform: "zcode", sessionId: sessId, skipEvent: true, fullMemoryIds: true }),
-      new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), 3500)),
+      getRepoContext(repoRoot, cfg, {
+        platform: "zcode",
+        sessionId: sessId,
+        autoIndex: false,
+        skipEvent: true,
+        fullMemoryIds: true,
+      }),
+      new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), 3500).unref()),
     ]);
     const meta = gitMetadata(repoRoot);
     const repoMap =
       ctxData.repo_map && !String(ctxData.repo_map).startsWith("Not indexed yet.")
         ? ctxData.repo_map
         : "";
-    brief = formatSessionBrief(ctxData.repo_id, meta, ctxData.memories || [], repoMap, queued);
+    brief = formatSessionBrief(
+      ctxData.repo_id,
+      meta,
+      ctxData.memories || [],
+      repoMap,
+      queued,
+      undefined,
+      isGraphRuntimeReady()
+    );
     recordEvent({
       platform: "zcode",
       sessionId: sessId,
@@ -97,6 +112,7 @@ async function main() {
       memoryIds: deliveredMemoryIds(brief, ctxData.memories || []),
       latencyMs: Date.now() - t0,
       tokensSavedEst: (ctxData.memories?.length || 0) * 120 + (repoMap ? 400 : 0),
+      contextBytes: Buffer.byteLength(brief, "utf8"),
       detail: `${ctxData.memories?.length || 0} memories loaded`,
       ok: true,
     });

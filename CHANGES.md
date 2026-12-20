@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **ZCode & OpenCode hook/installer parity (`packages/zcodeqdrant-teamMemory/`, `packages/opencodeqdrant-teamMemory/`):**
+  - Updated ZCode `scripts/session_start.mjs` to pass `isGraphRuntimeReady()` into `formatSessionBrief` and record `contextBytes` in telemetry so ZCode sessions advertise `Graph: ready (JS/TS)` when the local graph runtime is available.
+  - Added `bashReadGuard` (duplicate and large unbounded shell file-dump protection) and embedded `bin/tm-compress.mjs` fallback command rewriting (`chooseCommandRewrite`) to ZCode `scripts/pre_tool_use.mjs`, plus `rawTokensEst` and `contextBytes` telemetry fields.
+  - Updated `uninstall.sh` in both OpenCode and ZCode packages to remove `qdrant-team-memory-explore`, and updated both `install.sh` scripts to restart a running `config-ui` daemon on upgrade (and include `bashReadGuard` / `handoffNudge` in ZCode's default `config.json` template).
+  - Expanded `tests/suite.test.mjs` to verify ZCode `bashReadGuard`, embedded `tm-compress.mjs` rewrite, `SessionStart` graph readiness advertisement, and OpenCode/ZCode `explore` skill install/uninstall cleanup.
+
 - **OpenCode 2.x cache-safe context hook & compaction reset (`packages/opencodeqdrant-teamMemory/plugin/opencodeqdrant-teamMemory.js`):**
   - Switched OpenCode 2.x `setup()` reminder injection from `session.hook("prompt")` to `session.hook("context")`, injecting `<system-reminder>` blocks onto user messages in `event.messages` across `content` array, `parts` array, and plain string `content` formats.
   - Added a bounded per-session `promptReminders` cache (max 120 entries, keyed by message ID or turn index + SHA-1) so reconstructed conversation histories deterministically replay identical reminders without re-querying Qdrant or invalidating prompt caches.

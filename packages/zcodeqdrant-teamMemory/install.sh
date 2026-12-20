@@ -167,11 +167,17 @@ if [ ! -f "$CONFIG_DIR/config.json" ]; then
     "sessionBrief": true,
     "codeHints": true,
     "readGuard": true,
+    "bashReadGuard": true,
     "rtkRewrite": true,
-    "postEditIndex": true
+    "postEditIndex": true,
+    "handoffNudge": true
   }
 }
 JSON
+fi
+
+if [ -f "${QDRANT_TEAM_MEMORY_CACHE_DIR:-$HOME/.cache/qdrant-team-memory}/config-ui.pid" ]; then
+  node "$TARGET_DIR/bin/config-ui.mjs" restart >/dev/null 2>&1 || true
 fi
 
 echo ""
