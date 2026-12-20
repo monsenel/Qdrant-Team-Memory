@@ -3,7 +3,7 @@ import path from "node:path";
 import { Worker } from "node:worker_threads";
 import { recordEvent } from "./telemetry.js";
 import { createHash, randomUUID } from "node:crypto";
-import { getCacheDir, isPathAllowed } from "./config.js";
+import { expandUser, getCacheDir, isPathAllowed, readPolicyState } from "./config.js";
 import { computeCheckoutId, computeRepoId, resolveRepoRoot, listRepoFiles } from "./store.js";
 
 export const graphTool = {
@@ -88,6 +88,141 @@ export async function graphQuery(args, dashboard = false) {
   const start = performance.now();
   const dir = path.join(getCacheDir(), "graphs-v1");
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (dashboard && args.action === "suggest") {
+    const IGNORED_DIRS = new Set([
+      "node_modules", ".git", ".hg", ".svn", "dist", "build", "out", "target",
+      ".next", ".nuxt", ".cache", "coverage", "__pycache__", ".venv", "venv", "vendor",
+    ]);
+    const rawInput = String(args.input || "").trim();
+    const expanded = rawInput ? expandUser(rawInput) : "";
+    const recentRoots = new Set();
+    for (const name of fs.readdirSync(dir)) {
+      if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
+      try {
+        const { root: r } = JSON.parse(fs.readFileSync(path.join(dir, name), "utf8"));
+        if (r && isPathAllowed(r).allowed && fs.existsSync(r)) recentRoots.add(r);
+      } catch { /* skip invalid snapshots */ }
+    }
+    const workspaceRoots = [];
+    for (const rule of readPolicyState().rules || []) {
+      if (rule.kind !== "allow" || !rule.path) continue;
+      try {
+        const real = fs.realpathSync(expandUser(rule.path));
+        if (fs.statSync(real).isDirectory() && isPathAllowed(real).allowed) {
+          workspaceRoots.push(real);
+        }
+      } catch { /* skip missing allowlist entries */ }
+    }
+    const isProjectDir = (p) =>
+      fs.existsSync(path.join(p, ".git")) ||
+      fs.existsSync(path.join(p, "package.json")) ||
+      fs.existsSync(path.join(p, "tsconfig.json"));
+
+    const results = new Map();
+    const addCandidate = (p, kind) => {
+      try {
+        const real = fs.realpathSync(p);
+        if (!fs.statSync(real).isDirectory() || !isPathAllowed(real).allowed) return;
+        const resolvedKind = recentRoots.has(real)
+          ? "recent"
+          : isProjectDir(real)
+            ? "repo"
+            : kind;
+        const prev = results.get(real);
+        const rank = { recent: 0, repo: 1, workspace: 2, dir: 3 };
+        if (!prev || rank[resolvedKind] < rank[prev.kind]) {
+          results.set(real, { path: real, kind: resolvedKind });
+        }
+      } catch { /* ignore unreadable dirs */ }
+    };
+
+    const listChildDirs = (parentDir, prefixLower = "", allowHidden = false, cap = 60) => {
+      let entries;
+      try {
+        entries = fs.readdirSync(parentDir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      let added = 0;
+      for (const ent of entries) {
+        if (added >= cap) break;
+        if (!ent.isDirectory()) continue;
+        const name = ent.name;
+        if (!allowHidden && name.startsWith(".")) continue;
+        if (IGNORED_DIRS.has(name)) continue;
+        if (prefixLower && !name.toLowerCase().startsWith(prefixLower)) continue;
+        addCandidate(path.join(parentDir, name), "dir");
+        added++;
+      }
+    };
+
+    if (!expanded) {
+      for (const r of recentRoots) addCandidate(r, "recent");
+      for (const ws of workspaceRoots) {
+        addCandidate(ws, "workspace");
+        listChildDirs(ws, "", false, 30);
+      }
+    } else if (path.isAbsolute(expanded)) {
+      const endsWithSep = expanded.endsWith("/") || expanded.endsWith(path.sep);
+      const norm = endsWithSep && expanded.length > 1 ? expanded.slice(0, -1) : expanded;
+      let isExactDir = false;
+      try {
+        isExactDir = fs.existsSync(norm) && fs.statSync(norm).isDirectory();
+      } catch {}
+
+      if (endsWithSep && isExactDir) {
+        if (isPathAllowed(norm).allowed) {
+          listChildDirs(norm, "", false, 60);
+        } else {
+          // Allow navigating down toward a deeper allowlisted workspace root
+          for (const ws of workspaceRoots) {
+            if (ws.startsWith(norm + path.sep)) addCandidate(ws, "workspace");
+          }
+        }
+      } else {
+        const parentDir = path.dirname(norm);
+        const basePrefix = path.basename(norm).toLowerCase();
+        const allowHidden = basePrefix.startsWith(".");
+        if (isExactDir && isPathAllowed(norm).allowed) {
+          addCandidate(norm, workspaceRoots.includes(norm) ? "workspace" : "dir");
+          listChildDirs(norm, "", false, 35);
+        }
+        if (parentDir && parentDir !== norm) {
+          listChildDirs(parentDir, basePrefix, allowHidden, 50);
+        }
+        // Also surface any matching allowlist roots or recent roots
+        const needle = norm.toLowerCase();
+        for (const r of recentRoots) {
+          if (r.toLowerCase().includes(needle)) addCandidate(r, "recent");
+        }
+        for (const ws of workspaceRoots) {
+          if (ws.toLowerCase().startsWith(needle)) addCandidate(ws, "workspace");
+        }
+      }
+    } else {
+      // Partial name search across allowlist workspaces + their immediate subdirs + recent graphs
+      const needle = expanded.toLowerCase();
+      for (const r of recentRoots) {
+        if (r.toLowerCase().includes(needle)) addCandidate(r, "recent");
+      }
+      for (const ws of workspaceRoots) {
+        if (ws.toLowerCase().includes(needle)) addCandidate(ws, "workspace");
+        let entries = [];
+        try { entries = fs.readdirSync(ws, { withFileTypes: true }); } catch {}
+        for (const ent of entries) {
+          if (!ent.isDirectory() || ent.name.startsWith(".") || IGNORED_DIRS.has(ent.name)) continue;
+          const full = path.join(ws, ent.name);
+          if (full.toLowerCase().includes(needle)) addCandidate(full, "dir");
+        }
+      }
+    }
+
+    const rank = { recent: 0, repo: 1, workspace: 2, dir: 3 };
+    const suggestions = [...results.values()]
+      .sort((a, b) => rank[a.kind] - rank[b.kind] || a.path.localeCompare(b.path))
+      .slice(0, 24);
+    return { suggestions };
+  }
   if (dashboard && args.action === "list") {
     const indexes = [];
     for (const name of fs.readdirSync(dir)) {
@@ -128,6 +263,95 @@ export async function graphQuery(args, dashboard = false) {
       allowed.set(n.file, ok);
     }
     return allowed.get(n.file);
+  }
+  if (dashboard && args.action === "network") {
+    const validIds = new Set();
+    const validNodes = [];
+    for (const n of nodes) {
+      if (valid(n)) {
+        validIds.add(n.id);
+        validNodes.push(n);
+      }
+    }
+    const validEdges = [];
+    const degMap = new Map();
+    const adj = new Map();
+    for (const [from, to] of edges) {
+      if (!validIds.has(from) || !validIds.has(to) || from === to) continue;
+      validEdges.push([from, to]);
+      degMap.set(from, (degMap.get(from) || 0) + 1);
+      degMap.set(to, (degMap.get(to) || 0) + 1);
+      if (!adj.has(from)) adj.set(from, []);
+      if (!adj.has(to)) adj.set(to, []);
+      adj.get(from).push(to);
+      adj.get(to).push(from);
+    }
+    const maxNodes = Math.max(100, Math.min(1800, Number(args.limit) || 900));
+    let selected = validNodes;
+    if (validNodes.length > maxNodes) {
+      const picked = new Set();
+      const focusId = Number.isInteger(args.id) && validIds.has(args.id) ? args.id : null;
+      if (focusId !== null) {
+        picked.add(focusId);
+        const hop1 = adj.get(focusId) || [];
+        for (const nb of hop1) {
+          if (picked.size >= maxNodes) break;
+          picked.add(nb);
+        }
+        for (const nb of hop1) {
+          for (const nb2 of adj.get(nb) || []) {
+            if (picked.size >= maxNodes) break;
+            picked.add(nb2);
+          }
+        }
+      }
+      const ranked = [...validNodes].sort((a, b) => (degMap.get(b.id) || 0) - (degMap.get(a.id) || 0));
+      for (const n of ranked) {
+        if (picked.size >= maxNodes) break;
+        picked.add(n.id);
+      }
+      selected = validNodes.filter(n => picked.has(n.id));
+    }
+    const groupLabel = (file) => {
+      const parts = String(file || "").split("/").filter(Boolean);
+      if (parts.length <= 1) return parts[0] || "root";
+      if (parts[0] === "packages" && parts.length >= 2) return parts[1];
+      if ((parts[0] === "src" || parts[0] === "app" || parts[0] === "lib" || parts[0] === "client" || parts[0] === "server") && parts.length >= 3) {
+        return parts[0] + "/" + parts[1];
+      }
+      return parts.slice(0, Math.min(2, parts.length - 1)).join("/");
+    };
+    const groupIndex = new Map();
+    const groups = [];
+    const idxById = new Map();
+    const netNodes = selected.map((n, idx) => {
+      idxById.set(n.id, idx);
+      const gl = groupLabel(n.file);
+      let g = groupIndex.get(gl);
+      if (g === undefined) {
+        g = groups.length;
+        groupIndex.set(gl, g);
+        groups.push(gl);
+      }
+      return { id: n.id, name: n.name, file: n.file, line: n.line, g, deg: degMap.get(n.id) || 0 };
+    });
+    const netEdges = [];
+    for (const [from, to] of validEdges) {
+      const s = idxById.get(from);
+      const t = idxById.get(to);
+      if (s !== undefined && t !== undefined) netEdges.push([s, t]);
+    }
+    return {
+      root,
+      built,
+      totalNodes: validNodes.length,
+      totalEdges: validEdges.length,
+      capped: selected.length < validNodes.length,
+      groups,
+      nodes: netNodes,
+      edges: netEdges,
+      ms: Math.round(performance.now() - start),
+    };
   }
 
   const rawQuery = String(args.query || "").trim().toLowerCase();

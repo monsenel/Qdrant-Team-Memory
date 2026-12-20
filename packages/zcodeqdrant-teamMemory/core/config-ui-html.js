@@ -23,7 +23,13 @@ export function renderConfigUiHtml(title = "agyqdrant-teamMemory") {
     --warn: #f59e0b;
     --bad: #ef4444;
   }
-  * { box-sizing: border-box; }
+  * { box-sizing: border-box; scrollbar-width: thin; scrollbar-color: rgba(167,139,250,0.28) transparent; }
+  ::-webkit-scrollbar { width: 6px; height: 6px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: rgba(167,139,250,0.24); border-radius: 999px; }
+  ::-webkit-scrollbar-thumb:hover { background: rgba(167,139,250,0.48); }
+  ::-webkit-scrollbar-button { display: none; width: 0; height: 0; }
+  ::-webkit-scrollbar-corner { background: transparent; }
   body {
     margin: 0;
     background: var(--bg);
@@ -58,10 +64,13 @@ export function renderConfigUiHtml(title = "agyqdrant-teamMemory") {
   .graph-view .card { min-width:0; margin-bottom:10px }
   .graph-view input { min-width:0; max-width:100% }
   .graph-count { font-size:24px; font-weight:600 }
-  .graph-area { display:grid; grid-template-columns:minmax(175px,22%) minmax(0,1fr); gap:14px }
+  .graph-area { display:grid; grid-template-columns:minmax(195px,24%) minmax(0,1fr); gap:14px; align-items:stretch; margin-bottom:12px }
   .graph-chart { display:grid; grid-template-columns:1fr 25px 1fr 25px 1fr; align-items:center; background:radial-gradient(#ffffff12 1px,transparent 1px) 0 0/15px 15px,var(--surface) }
   .graph-arrow { color:var(--cyan); text-align:center; font-size:20px }
   .graph-col { min-width:0; max-height:340px; overflow:auto; padding:4px }
+  .graph-matches-col { height:376px; max-height:376px; padding:0 6px 6px 2px; overflow-y:auto; overscroll-behavior:contain }
+  .graph-area.is-network .graph-matches-col { height:480px; max-height:480px }
+  .graph-matches-col > .eyebrow { position:sticky; top:0; z-index:2; margin:0 0 6px; padding:4px 2px 6px; background:linear-gradient(180deg,var(--bg) 75%,transparent) }
   .graph-node.btn { display:block; width:100%; margin:7px 0; text-align:left; background:var(--surface2); white-space:normal; overflow-wrap:anywhere }
   .graph-node small { display:block; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; direction:rtl; text-align:left }
   .graph-node.selected,.graph-node:hover { border-color:var(--accent); background:#1b3257 }
@@ -313,22 +322,62 @@ export function renderConfigUiHtml(title = "agyqdrant-teamMemory") {
   #panel .ev-row.sel{background:#a18bff1a}
   #panel .inspector{border:1px solid #ffffff14;border-radius:12px;overflow-wrap:anywhere;line-height:1.7;background:#0c0e17}
   .graph-view form.row{gap:10px}
+  .graph-suggest-wrap{position:relative;display:flex;min-width:0}
+  .graph-suggest-wrap>input{width:100%}
+  .graph-suggest-menu{position:absolute;top:calc(100% + 6px);left:0;right:0;z-index:40;max-height:280px;overflow-y:auto;padding:5px;border-radius:11px;background:rgba(13,15,25,.96);backdrop-filter:blur(12px);border:1px solid rgba(173,155,255,.26);box-shadow:0 14px 36px rgba(0,0,0,.6)}
+  .graph-suggest-item{display:flex;align-items:center;justify-content:space-between;gap:10px;width:100%;padding:7px 10px;border:1px solid transparent;border-radius:8px;background:transparent;color:#dbe2f3;text-align:left;cursor:pointer;font-size:12px;transition:background-color .12s ease,border-color .12s ease}
+  .graph-suggest-item:hover,.graph-suggest-item.active{background:rgba(139,116,255,.2);border-color:rgba(173,155,255,.4);color:#f5f2ff}
+  .graph-suggest-path{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+  .graph-suggest-badge{flex:0 0 auto;font-size:9.5px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;padding:2px 6px;border-radius:5px;background:rgba(255,255,255,.07);color:#9da6bf}
+  .graph-suggest-badge.recent{background:rgba(167,139,250,.22);color:#d8ccff}
+  .graph-suggest-badge.repo{background:rgba(56,189,248,.18);color:#7dd3fc}
+  .graph-suggest-badge.workspace{background:rgba(34,197,94,.18);color:#86efac}
   .graph-view>p{font-size:12px;margin:12px 0 20px}
   #panel .graph-view .kpis .card{margin:0;padding:16px}
-  #panel .graph-chart{background:radial-gradient(#ffffff12 1px,transparent 1px) 0 0/16px 16px,linear-gradient(120deg,#19172d,#101923);grid-template-columns:minmax(0,1fr) 20px minmax(0,1fr) 20px minmax(0,1fr)}
+  #panel .graph-stage{position:relative;padding:0;margin-bottom:0;overflow:hidden;background:radial-gradient(#ffffff12 1px,transparent 1px) 0 0/16px 16px,linear-gradient(120deg,#19172d,#101923);height:376px;display:flex;flex-direction:column}
+  #panel .graph-stage.is-network{height:480px;background:radial-gradient(#ffffff0d 1px,transparent 1px) 0 0/18px 18px,linear-gradient(145deg,#0d0f1a,#080a12);border-color:rgba(167,139,250,.22)}
+  #panel .graph-stage.fullscreen{position:fixed;inset:18px;height:auto;z-index:1000;margin:0;border-radius:16px;box-shadow:0 28px 90px rgba(0,0,0,.78);border-color:rgba(173,155,255,.35)}
+  #panel .graph-stage .graph-chart{flex:1;min-height:0;display:grid;align-items:center;padding:44px 16px 16px;background:transparent;border:0;margin:0;grid-template-columns:minmax(0,1fr) 20px minmax(0,1fr) 20px minmax(0,1fr)}
+  .graph-mode-switch{position:absolute;top:10px;right:10px;z-index:8;display:inline-flex;gap:2px;padding:3px;border-radius:10px;background:rgba(12,14,24,.78);backdrop-filter:blur(10px);border:1px solid rgba(173,155,255,.2);box-shadow:0 6px 18px rgba(0,0,0,.35)}
+  .graph-mode-btn{display:inline-flex;align-items:center;justify-content:center;width:30px;height:28px;border:1px solid transparent;border-radius:7px;background:transparent;color:#9da6bf;cursor:pointer;padding:0;transition:background-color .16s ease,color .16s ease,border-color .16s ease}
+  .graph-mode-btn:hover{color:#f0ecff;background:rgba(255,255,255,.07)}
+  .graph-mode-btn.active{background:rgba(139,116,255,.28);border-color:rgba(173,155,255,.55);color:#f3efff;box-shadow:0 0 12px rgba(139,116,255,.25)}
+  .graph-mode-btn:focus-visible,.graph-net-ctl:focus-visible,.graph-net-chip:focus-visible{outline:2px solid #ad9bff;outline-offset:2px}
+  .graph-net-host{flex:1;display:flex;min-height:0;height:100%;position:relative}
+  .graph-net-wrap{position:relative;flex:1;width:100%;height:100%;overflow:hidden;user-select:none}
+  .graph-net-canvas{display:block;width:100%;height:100%;cursor:grab;touch-action:none}
+  .graph-net-loading,.graph-net-empty{margin:auto;padding:24px;font-size:12px}
+  .graph-net-hud{position:absolute;top:12px;left:12px;z-index:6;max-width:min(360px,calc(100% - 104px));padding:9px 12px;border-radius:10px;background:rgba(11,13,23,.86);backdrop-filter:blur(10px);border:1px solid rgba(173,155,255,.22);box-shadow:0 8px 24px rgba(0,0,0,.42);pointer-events:none}
+  .graph-net-hud-title{display:flex;align-items:center;gap:7px;font-size:12.5px;color:#f3efff}
+  .graph-net-hud-loc{font-size:11px;margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .graph-net-hud-meta{font-size:11px;color:#a5b4fc;margin-top:4px}
+  .graph-net-dot{width:7px;height:7px;border-radius:50%;flex:0 0 7px;box-shadow:0 0 6px currentColor}
+  .graph-net-legend{position:absolute;left:10px;bottom:10px;z-index:6;display:flex;flex-wrap:nowrap;overflow-x:auto;gap:5px;max-width:calc(100% - 182px);padding-bottom:2px;pointer-events:auto;scrollbar-width:none}
+  .graph-net-legend::-webkit-scrollbar{display:none}
+  .graph-net-chip{flex:0 0 auto;display:inline-flex;align-items:center;gap:5px;padding:3px 8px;border-radius:999px;background:rgba(12,14,24,.78);backdrop-filter:blur(8px);border:1px solid rgba(255,255,255,.1);color:#cbd5e1;font-size:10.5px;cursor:pointer;white-space:nowrap;transition:border-color .15s ease,background-color .15s ease,color .15s ease}
+  .graph-net-chip:hover,.graph-net-chip.active{border-color:rgba(173,155,255,.55);background:rgba(139,116,255,.22);color:#f4f1ff}
+  .graph-net-chip-n{color:#8f98ad;font-size:10px;font-variant-numeric:tabular-nums}
+  .graph-net-cap{flex:0 0 auto;display:inline-flex;align-items:center;padding:3px 8px;border-radius:999px;background:rgba(12,14,24,.68);border:1px solid rgba(255,255,255,.08);color:#8f98ad;font-size:10px;white-space:nowrap}
+  .graph-net-dock{position:absolute;right:10px;bottom:10px;z-index:6;display:inline-flex;gap:2px;padding:3px;border-radius:10px;background:rgba(12,14,24,.82);backdrop-filter:blur(10px);border:1px solid rgba(255,255,255,.12);box-shadow:0 6px 18px rgba(0,0,0,.38)}
+  .graph-net-ctl{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;border:1px solid transparent;border-radius:7px;background:transparent;color:#a7b0c7;cursor:pointer;padding:0;transition:background-color .15s ease,color .15s ease}
+  .graph-net-ctl:hover{background:rgba(255,255,255,.1);color:#f4f1ff}
   #panel .graph-node.selected{background:#362e60;color:#eeeaff;border-color:#ad9bff}
   #panel .graph-node{padding:12px;overflow:hidden;text-align:left}
   #panel .graph-view pre{border-radius:12px;color:#cbc9eb;padding:16px}
   .graph-view .graph-count{color:#d2c8ff;font-weight:550}
   @media(max-width:800px){
-    .library,#panel .graph-chart,.graph-area,#panel .grid,#panel .grid2{grid-template-columns:minmax(0,1fr)}
+    .library,#panel .graph-chart,#panel .graph-stage .graph-chart,.graph-area,#panel .grid,#panel .grid2{grid-template-columns:minmax(0,1fr)}
+    #panel .graph-stage{padding:0;height:auto;min-height:360px}
+    #panel .graph-stage.is-network{height:400px}
+    .graph-matches-col,.graph-area.is-network .graph-matches-col{height:auto;max-height:220px}
+    .graph-net-legend{max-width:calc(100% - 24px);bottom:48px}
     .metric-strip>div{flex:0 0 50%;padding:8px}
     .graph-view .kpis{grid-template-columns:repeat(2,minmax(0,1fr))}
     #panel :is(.card,.mem,.analysis-card,.metric-strip){padding:15px}
     .settings-nav,.project-counts{gap:7px}
     .project-counts{font-size:12px}
     .rule{flex-wrap:wrap}
-    .graph-view form input,.library+.row{flex:1 1 100%}
+    .graph-view form input,.graph-suggest-wrap,.library+.row{flex:1 1 100%}
     .bar-row{grid-template-columns:1fr 1fr}
     .bar-row .bar-track{display:none}
   }
