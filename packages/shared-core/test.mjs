@@ -2239,3 +2239,34 @@ test("truncated briefs never credit another memory with the same display prefix"
   const brief = "repo\nActive memories:\n- [decision] (12345678) first\n- [decision] (12345678) ";
   assert.deepEqual(deliveredMemoryIds(brief, memories),[memories[0].id]);
 });
+
+test("serveHtmlAtUi serves the shared dashboard configured with a custom apiPrefix", async () => {
+  const env = withTempEnv();
+  const prefix = "/api/dshqdrant-teammemory";
+  const handler = createApiHandler({
+    apiPrefix: prefix,
+    uiTitle: "dshqdrant-teamMemory",
+    serveHtmlAtUi: true,
+    lockedPlatform: "dsh",
+  });
+  const server = http.createServer(handler);
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  try {
+    const port = server.address().port;
+    const res = await fetch(`http://127.0.0.1:${port}${prefix}/ui?tab=live&session=dsh:s1`);
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get("content-type") || "", /text\/html/);
+    const html = await res.text();
+    assert.ok(html.includes(`const API_BASE = ${JSON.stringify(prefix)};`));
+    assert.ok(html.includes("fetch(API_BASE + path, init)"));
+    assert.doesNotMatch(html, /fetch\('\/api' \+ path/);
+    assert.match(html, /Code Graph/);
+    assert.match(html, /Running plugins/);
+    assert.match(html, /function savingsHome\(/);
+    assert.match(html, /function graphPanel\(/);
+    assert.match(html, /pinnedSession/);
+  } finally {
+    await new Promise((r) => server.close(r));
+    env.cleanup();
+  }
+});

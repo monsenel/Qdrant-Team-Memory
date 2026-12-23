@@ -3,6 +3,7 @@
 ## v0.3.0
 
 - **Local JS/TS call graph & dashboard graph view:** Added shared `graph.js`, `graph-worker.js`, and `graph-panel.js` modules, checkout isolation and caches, runtime reporting, graph routing/sharing groups, and tests covering graph routing, sharing groups, and checkout isolation.
+- **Unified DeepSeek Harness dashboard:** DSH now serves and embeds the shared dashboard at `/api/dshqdrant-teammemory/ui` (with parameterized `API_BASE`, query-param initial tab, and session pinning) so the in-app **Team Memory** panel stays in sync with **Overview**, **Activity**, **Code Graph**, **Sharing details**, and **Settings → Running plugins**, while preserving the native header savings pill and per-session composer rules dock.
 - **Configurable rules & session overrides:** Added global and per-session configurable rules, API, and Web UI; wired hooks, MCP tools, OpenCode/DSH plugins, dashboard panel, and configure tools to session rules; scoped dashboard settings and session overrides by harness; documented rules and RTK controls.
 - **Retrieval, telemetry & prompt filtering:** Isolated checkout caches, tracked shared retrieval telemetry, filtered low-signal prompts and `goal_round` wrappers in the store, and expanded test coverage.
 - **OpenCode 2.x cache-safe context hook & compaction reset (`packages/opencodeqdrant-teamMemory/plugin/opencodeqdrant-teamMemory.js`):**
