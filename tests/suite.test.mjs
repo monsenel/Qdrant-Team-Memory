@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -1583,9 +1583,10 @@ describe("Hooks, Telemetry, MCP & DSH Plugin", () => {
     );
     const ocInst = spawnSync("bash", [path.join(OPENCODE_ROOT, "install.sh")], {
       encoding: "utf8",
-      env: { ...process.env, OPENCODE_CONFIG_DIR: fakeOc, QDRANT_TEAM_MEMORY_CONFIG_DIR: CFG_DIR },
+      env: { ...process.env, OPENCODE_CONFIG_DIR: fakeOc, QDRANT_TEAM_MEMORY_CONFIG_DIR: CFG_DIR, QDRANT_TEAM_MEMORY_CACHE_DIR: CACHE_DIR },
     });
     assert.equal(ocInst.status, 0);
+    assert.ok(fs.existsSync(path.join(fakeOc, "skills", "qdrant-team-memory-explore", "SKILL.md")));
     const ocJson = JSON.parse(fs.readFileSync(path.join(fakeOc, "opencode.json"), "utf8"));
     assert.equal(ocJson.mcp?.["qdrant-teammemory"]?.type, "local");
     assert.ok(Array.isArray(ocJson.mcp?.["qdrant-teammemory"]?.command));
@@ -1596,6 +1597,7 @@ describe("Hooks, Telemetry, MCP & DSH Plugin", () => {
       env: { ...process.env, OPENCODE_CONFIG_DIR: fakeOc },
     });
     assert.equal(ocUninst.status, 0);
+    assert.equal(fs.existsSync(path.join(fakeOc, "skills", "qdrant-team-memory-explore")), false);
     const ocJsonAfter = JSON.parse(fs.readFileSync(path.join(fakeOc, "opencode.json"), "utf8"));
     assert.equal(ocJsonAfter.mcp, undefined);
     assert.equal(ocJsonAfter.model, "test");
@@ -1661,6 +1663,68 @@ describe("Hooks, Telemetry, MCP & DSH Plugin", () => {
     assert.equal(zGuard2.status, 0);
     assert.equal(zGuard2.stdout.trim(), "");
 
+    // 3b. ZCode PreToolUse Bash read guard blocks unbounded cat of large file and rewrites safe commands with tm-compress fallback
+    const zBashGuard = spawnSync(process.execPath, [path.join(ZCODE_ROOT, "scripts", "pre_tool_use.mjs")], {
+      input: JSON.stringify({
+        session_id: "z-s2",
+        cwd: zRepo,
+        tool_name: "Bash",
+        tool_input: { command: `cat ${bigFile}` },
+      }),
+      encoding: "utf8",
+      env: { ...process.env, QDRANT_TEAM_MEMORY_CONFIG_DIR: CFG_DIR, QDRANT_TEAM_MEMORY_CACHE_DIR: CACHE_DIR },
+    });
+    assert.equal(zBashGuard.status, 0);
+    const zBashOut = JSON.parse(zBashGuard.stdout);
+    assert.deepEqual(Object.keys(zBashOut), ["hookSpecificOutput"]);
+    assert.equal(zBashOut.hookSpecificOutput.permissionDecision, "deny");
+    assert.match(zBashOut.hookSpecificOutput.permissionDecisionReason, /Large unbounded bash read/i);
+
+    const zCompress = spawnSync(process.execPath, [path.join(ZCODE_ROOT, "scripts", "pre_tool_use.mjs")], {
+      input: JSON.stringify({
+        session_id: "z-s2",
+        cwd: zRepo,
+        tool_name: "Bash",
+        tool_input: { command: "git status" },
+      }),
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        PATH: path.dirname(process.execPath),
+        HOME: TMP,
+        QDRANT_TEAM_MEMORY_CONFIG_DIR: CFG_DIR,
+        QDRANT_TEAM_MEMORY_CACHE_DIR: CACHE_DIR,
+      },
+    });
+    assert.equal(zCompress.status, 0);
+    const zCompOut = JSON.parse(zCompress.stdout);
+    assert.deepEqual(Object.keys(zCompOut), ["hookSpecificOutput"]);
+    assert.equal(zCompOut.hookSpecificOutput.permissionDecision, "allow");
+    assert.match(zCompOut.hookSpecificOutput.updatedInput.command, /tm-compress\.mjs/);
+
+    // 3c. ZCode SessionStart advertises Graph readiness when local graph-runtime exists
+    const zGraphCache = path.join(TMP, "zcode-graph-cache");
+    const fakeTs = path.join(zGraphCache, "graph-runtime", "node_modules", "typescript", "lib", "typescript.js");
+    fs.mkdirSync(path.dirname(fakeTs), { recursive: true });
+    fs.writeFileSync(fakeTs, "module.exports = {};\n", "utf8");
+    const zStart = await new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [path.join(ZCODE_ROOT, "scripts", "session_start.mjs")], {
+        env: { ...process.env, QDRANT_TEAM_MEMORY_CONFIG_DIR: CFG_DIR, QDRANT_TEAM_MEMORY_CACHE_DIR: zGraphCache },
+      });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (d) => (stdout += d));
+      child.stderr.on("data", (d) => (stderr += d));
+      child.on("error", reject);
+      child.on("close", (status) => resolve({ status, stdout, stderr }));
+      child.stdin.end(JSON.stringify({ session_id: "z-s3", cwd: zRepo }));
+    });
+    assert.equal(zStart.status, 0, zStart.stderr);
+    const zStartOut = JSON.parse(zStart.stdout);
+    assert.deepEqual(Object.keys(zStartOut), ["hookSpecificOutput"]);
+    assert.equal(zStartOut.hookSpecificOutput.hookEventName, "SessionStart");
+    assert.match(zStartOut.hookSpecificOutput.additionalContext, /Graph: ready \(JS\/TS\)/);
+
     // 4. ZCode install.sh and uninstall.sh preserve existing ZCODE_HOME state
     const fakeZcode = path.join(TMP, "fake-zcode-home");
     fs.mkdirSync(path.join(fakeZcode, "cli"), { recursive: true });
@@ -1673,9 +1737,10 @@ describe("Hooks, Telemetry, MCP & DSH Plugin", () => {
 
     const inst = spawnSync("bash", [path.join(ZCODE_ROOT, "install.sh")], {
       encoding: "utf8",
-      env: { ...process.env, ZCODE_HOME: fakeZcode, QDRANT_TEAM_MEMORY_CONFIG_DIR: CFG_DIR },
+      env: { ...process.env, ZCODE_HOME: fakeZcode, QDRANT_TEAM_MEMORY_CONFIG_DIR: CFG_DIR, QDRANT_TEAM_MEMORY_CACHE_DIR: CACHE_DIR },
     });
     assert.equal(inst.status, 0, inst.stderr);
+    assert.ok(fs.existsSync(path.join(fakeZcode, "skills", "qdrant-team-memory-explore", "SKILL.md")));
     const afterInst = JSON.parse(fs.readFileSync(path.join(fakeZcode, "cli", "config.json"), "utf8"));
     assert.equal(afterInst.plugins.enabledPlugins["existing@official"], true);
     assert.equal(afterInst.mcp.servers["zcodeqdrant-teammemory"].type, "stdio");
@@ -1689,6 +1754,7 @@ describe("Hooks, Telemetry, MCP & DSH Plugin", () => {
       env: { ...process.env, ZCODE_HOME: fakeZcode },
     });
     assert.equal(uninst.status, 0, uninst.stderr);
+    assert.equal(fs.existsSync(path.join(fakeZcode, "skills", "qdrant-team-memory-explore")), false);
     const afterUninst = JSON.parse(fs.readFileSync(path.join(fakeZcode, "cli", "config.json"), "utf8"));
     assert.equal(afterUninst.plugins.enabledPlugins["existing@official"], true);
     assert.equal(afterUninst.mcp, undefined);

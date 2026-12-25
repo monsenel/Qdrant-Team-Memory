@@ -9,7 +9,8 @@ SKILLS_DIR="$OPENCODE_CONFIG_DIR/skills"
 rm -rf "$TARGET_DIR" \
   "$PLUGINS_DIR/opencodeqdrant-teamMemory.js" \
   "$SKILLS_DIR/qdrant-team-memory-handoff" \
-  "$SKILLS_DIR/qdrant-team-memory-configure"
+  "$SKILLS_DIR/qdrant-team-memory-configure" \
+  "$SKILLS_DIR/qdrant-team-memory-explore"
 
 node -e '
 const fs = require("fs");

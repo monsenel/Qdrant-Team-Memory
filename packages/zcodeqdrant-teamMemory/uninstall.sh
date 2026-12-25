@@ -7,7 +7,8 @@ SKILLS_DIR="$ZCODE_HOME/skills"
 
 rm -rf "$TARGET_DIR" \
   "$SKILLS_DIR/qdrant-team-memory-handoff" \
-  "$SKILLS_DIR/qdrant-team-memory-configure"
+  "$SKILLS_DIR/qdrant-team-memory-configure" \
+  "$SKILLS_DIR/qdrant-team-memory-explore"
 
 node -e '
 const fs = require("fs");

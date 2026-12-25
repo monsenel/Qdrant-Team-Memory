@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- **ZCode & OpenCode hook/installer parity (`packages/zcodeqdrant-teamMemory/`, `packages/opencodeqdrant-teamMemory/`):**
+  - Updated ZCode `scripts/session_start.mjs` to pass `isGraphRuntimeReady()` into `formatSessionBrief` and record `contextBytes` in telemetry so ZCode sessions advertise `Graph: ready (JS/TS)` when the local graph runtime is available.
+  - Added `bashReadGuard` (duplicate and large unbounded shell file-dump protection) and embedded `bin/tm-compress.mjs` fallback command rewriting (`chooseCommandRewrite`) to ZCode `scripts/pre_tool_use.mjs`, plus `rawTokensEst` and `contextBytes` telemetry fields.
+  - Updated `uninstall.sh` in both OpenCode and ZCode packages to remove `qdrant-team-memory-explore`, and updated both `install.sh` scripts to restart a running `config-ui` daemon on upgrade (and include `bashReadGuard` / `handoffNudge` in ZCode's default `config.json` template).
+  - Expanded `tests/suite.test.mjs` to verify ZCode `bashReadGuard`, embedded `tm-compress.mjs` rewrite, `SessionStart` graph readiness advertisement, and OpenCode/ZCode `explore` skill install/uninstall cleanup.
+
 ## v0.3.0
 
 - **Code Graph interactive network view & Workspace Access path autocomplete (`packages/shared-core/graph.js`, `graph-panel.js`, `config-ui-html.js`):**

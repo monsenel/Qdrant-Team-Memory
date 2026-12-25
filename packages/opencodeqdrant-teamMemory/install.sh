@@ -108,6 +108,10 @@ if [ ! -f "$CONFIG_DIR/config.json" ]; then
 JSON
 fi
 
+if [ -f "${QDRANT_TEAM_MEMORY_CACHE_DIR:-$HOME/.cache/qdrant-team-memory}/config-ui.pid" ]; then
+  node "$TARGET_DIR/bin/config-ui.mjs" restart >/dev/null 2>&1 || true
+fi
+
 echo ""
 echo "Installed opencodeqdrant-teamMemory to: $TARGET_DIR"
 echo "Plugin registered at: $PLUGINS_DIR/opencodeqdrant-teamMemory.js"
