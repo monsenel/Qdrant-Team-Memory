@@ -704,6 +704,7 @@ export function apply(ctx) {
     const apiHandler = createApiHandler({
       apiPrefix: API_PREFIX,
       uiTitle: "dshqdrant-teamMemory",
+      serveHtmlAtUi: true,
       lockedPlatform: "dsh",
     });
 

@@ -8,11 +8,24 @@
   - Updated `uninstall.sh` in both OpenCode and ZCode packages to remove `qdrant-team-memory-explore`, and updated both `install.sh` scripts to restart a running `config-ui` daemon on upgrade (and include `bashReadGuard` / `handoffNudge` in ZCode's default `config.json` template).
   - Expanded `tests/suite.test.mjs` to verify ZCode `bashReadGuard`, embedded `tm-compress.mjs` rewrite, `SessionStart` graph readiness advertisement, and OpenCode/ZCode `explore` skill install/uninstall cleanup.
 
+## v0.3.0
+
+- **Code Graph interactive network view & Workspace Access path autocomplete (`packages/shared-core/graph.js`, `graph-panel.js`, `config-ui-html.js`):**
+  - Added an icon view switcher inside the Code Graph stage card to toggle in-place between the `Callers → Selected Symbol → Callees` flow view and an interactive zero-dependency HTML5 Canvas force-directed network graph (`action: "network"`).
+  - Implemented Barnes-Hut quadtree force layout with module-clustered coloring, screen-space node/edge scaling (sharp nodes and directional caller/callee arrowheads at up to 12× zoom), collision-avoiding labels, hover HUD, interactive cluster legend chips, node drag/pan/zoom/fit/fullscreen controls, equal-height `Matches` sidebar alignment, and refined dark scrollbars.
+  - Added allowlist-scoped path autocomplete (`action: "suggest"`) to the Code Graph repository path input, suggesting recent graphed repos, Workspace Access roots, and subdirectories with keyboard navigation (`↑`/`↓`, `Tab` drill-down, `Enter`, `Esc`) while strictly hiding paths outside `allow.txt`.
+  - Added automated tests for `action: "network"`, `action: "suggest"` allowlist enforcement, and inline dashboard script compilation.
+
+- **Local JS/TS call graph & dashboard graph view:** Added shared `graph.js`, `graph-worker.js`, and `graph-panel.js` modules, checkout isolation and caches, runtime reporting, graph routing/sharing groups, and tests covering graph routing, sharing groups, and checkout isolation.
+- **Unified DeepSeek Harness dashboard:** DSH now serves and embeds the shared dashboard at `/api/dshqdrant-teammemory/ui` (with parameterized `API_BASE`, query-param initial tab, and session pinning) so the in-app **Team Memory** panel stays in sync with **Overview**, **Activity**, **Code Graph**, **Sharing details**, and **Settings → Running plugins**, while preserving the native header savings pill and per-session composer rules dock.
+- **Configurable rules & session overrides:** Added global and per-session configurable rules, API, and Web UI; wired hooks, MCP tools, OpenCode/DSH plugins, dashboard panel, and configure tools to session rules; scoped dashboard settings and session overrides by harness; documented rules and RTK controls.
+- **Retrieval, telemetry & prompt filtering:** Isolated checkout caches, tracked shared retrieval telemetry, filtered low-signal prompts and `goal_round` wrappers in the store, and expanded test coverage.
 - **OpenCode 2.x cache-safe context hook & compaction reset (`packages/opencodeqdrant-teamMemory/plugin/opencodeqdrant-teamMemory.js`):**
   - Switched OpenCode 2.x `setup()` reminder injection from `session.hook("prompt")` to `session.hook("context")`, injecting `<system-reminder>` blocks onto user messages in `event.messages` across `content` array, `parts` array, and plain string `content` formats.
   - Added a bounded per-session `promptReminders` cache (max 120 entries, keyed by message ID or turn index + SHA-1) so reconstructed conversation histories deterministically replay identical reminders without re-querying Qdrant or invalidating prompt caches.
   - Added optional `session.hook("compaction")` reset handling in `setup()`, cleared `promptReminders` on `session.compacted` in `server()` and on workspace directory switches, and guarded against caching empty results if compaction occurs mid-retrieval.
-  - Expanded `tests/suite.test.mjs` with coverage for OpenCode 2.x `context` and `compaction` hooks (47/47 passing).
+  - Expanded `tests/suite.test.mjs` with coverage for OpenCode 2.x `context` and `compaction` hooks.
+- **Public repository docs & licensing:** Rewrote `README.md`, updated the dashboard screenshot, and adopted the MIT + NO CLAUDE license.
 
 ## v0.2.1
 

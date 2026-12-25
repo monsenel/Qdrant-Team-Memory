@@ -202,6 +202,7 @@ export function createApiHandler(options = {}) {
     apiPrefix = "/api",
     uiTitle = "agyqdrant-teamMemory",
     serveHtmlAtRoot = false,
+    serveHtmlAtUi = false,
     requireLocalHost = serveHtmlAtRoot,
     lockedPlatform = "",
     defaultPlatform = "",
@@ -232,7 +233,7 @@ export function createApiHandler(options = {}) {
         "content-type": "text/html; charset=utf-8",
         "cache-control": "no-store",
       });
-      res.end(renderConfigUiHtml(uiTitle));
+      res.end(renderConfigUiHtml(uiTitle, { apiBase: apiPrefix }));
       return;
     }
 
@@ -242,6 +243,15 @@ export function createApiHandler(options = {}) {
         /\/+$/,
         ""
       ) || "/";
+
+    if (serveHtmlAtUi && (routePath === "/ui" || routePath === "/") && method === "GET") {
+      res.writeHead(200, {
+        "content-type": "text/html; charset=utf-8",
+        "cache-control": "no-store",
+      });
+      res.end(renderConfigUiHtml(uiTitle, { apiBase: apiPrefix }));
+      return;
+    }
 
     try {
       if (typeof extraRoutes === "function") {

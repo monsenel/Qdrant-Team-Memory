@@ -2078,6 +2078,45 @@ test("graph resolves imported, forward, recursive and callback calls without Qdr
     const after = await graphQuery({...args,id:a.focus.id,built:a.built,symbol:"target",sourceFile:"b.ts"},true);
     assert.equal(after.focus.name,"target");
     assert.deepEqual(after.callers.map(n=>n.name),["target"]);
+    const net = await graphQuery({action:"network",repo_path:repo,id:after.focus.id},true);
+    assert.ok(net.nodes.some(n => n.id === after.focus.id && n.name === "target"));
+    assert.ok(Array.isArray(net.edges) && net.groups.length >= 1);
+    assert.equal(net.totalNodes, net.nodes.length);
+  } finally { env.cleanup(); }
+});
+
+test("graph suggest scopes path autocomplete to allowlisted workspaces and dashboard script compiles", async () => {
+  const { graphQuery } = await import("./graph.js");
+  const env = withTempEnv();
+  try {
+    const wsRaw = path.join(env.tmp, "ws");
+    fs.mkdirSync(path.join(wsRaw, "alpha-app", ".git"), { recursive: true });
+    fs.mkdirSync(path.join(wsRaw, "beta-lib"), { recursive: true });
+    fs.mkdirSync(path.join(env.tmp, "secret-outside"), { recursive: true });
+    const ws = fs.realpathSync(wsRaw);
+    const appDir = path.join(ws, "alpha-app");
+    const otherDir = path.join(ws, "beta-lib");
+    const outsideDir = fs.realpathSync(path.join(env.tmp, "secret-outside"));
+    addPolicyRule(ws, false);
+
+    const all = await graphQuery({ action: "suggest", input: "" }, true);
+    assert.ok(all.suggestions.some(s => s.path === ws && s.kind === "workspace"));
+    assert.ok(all.suggestions.some(s => s.path === appDir && s.kind === "repo"));
+    assert.ok(!all.suggestions.some(s => s.path === outsideDir));
+
+    const pref = await graphQuery({ action: "suggest", input: path.join(ws, "al") }, true);
+    assert.ok(pref.suggestions.some(s => s.path === appDir && s.kind === "repo"));
+    assert.ok(!pref.suggestions.some(s => s.path === otherDir));
+
+    const blocked = await graphQuery({ action: "suggest", input: outsideDir + path.sep }, true);
+    assert.deepEqual(blocked.suggestions, []);
+
+    const html = renderConfigUiHtml("test");
+    assert.match(html, /\.graph-mode-switch\b/);
+    assert.match(html, /\.graph-suggest-menu\b/);
+    assert.match(html, /buildNetworkCanvas/);
+    const script = html.split("<script>")[1].split("</script>")[0];
+    assert.doesNotThrow(() => new Function(script));
   } finally { env.cleanup(); }
 });
 
@@ -2238,4 +2277,35 @@ test("truncated briefs never credit another memory with the same display prefix"
   const memories = ["12345678-one","12345678-two"].map(id=>({id,kind:"decision"}));
   const brief = "repo\nActive memories:\n- [decision] (12345678) first\n- [decision] (12345678) ";
   assert.deepEqual(deliveredMemoryIds(brief, memories),[memories[0].id]);
+});
+
+test("serveHtmlAtUi serves the shared dashboard configured with a custom apiPrefix", async () => {
+  const env = withTempEnv();
+  const prefix = "/api/dshqdrant-teammemory";
+  const handler = createApiHandler({
+    apiPrefix: prefix,
+    uiTitle: "dshqdrant-teamMemory",
+    serveHtmlAtUi: true,
+    lockedPlatform: "dsh",
+  });
+  const server = http.createServer(handler);
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  try {
+    const port = server.address().port;
+    const res = await fetch(`http://127.0.0.1:${port}${prefix}/ui?tab=live&session=dsh:s1`);
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get("content-type") || "", /text\/html/);
+    const html = await res.text();
+    assert.ok(html.includes(`const API_BASE = ${JSON.stringify(prefix)};`));
+    assert.ok(html.includes("fetch(API_BASE + path, init)"));
+    assert.doesNotMatch(html, /fetch\('\/api' \+ path/);
+    assert.match(html, /Code Graph/);
+    assert.match(html, /Running plugins/);
+    assert.match(html, /function savingsHome\(/);
+    assert.match(html, /function graphPanel\(/);
+    assert.match(html, /pinnedSession/);
+  } finally {
+    await new Promise((r) => server.close(r));
+    env.cleanup();
+  }
 });

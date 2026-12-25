@@ -210,7 +210,7 @@ async function handleRequest(msg) {
         result: {
           protocolVersion: params?.protocolVersion || "2024-11-05",
           capabilities: { tools: {} },
-          serverInfo: { name: "opencodeqdrant-teammemory", version: "0.2.1" },
+          serverInfo: { name: "opencodeqdrant-teammemory", version: "0.3.0" },
         },
       });
     }
