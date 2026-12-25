@@ -2078,6 +2078,45 @@ test("graph resolves imported, forward, recursive and callback calls without Qdr
     const after = await graphQuery({...args,id:a.focus.id,built:a.built,symbol:"target",sourceFile:"b.ts"},true);
     assert.equal(after.focus.name,"target");
     assert.deepEqual(after.callers.map(n=>n.name),["target"]);
+    const net = await graphQuery({action:"network",repo_path:repo,id:after.focus.id},true);
+    assert.ok(net.nodes.some(n => n.id === after.focus.id && n.name === "target"));
+    assert.ok(Array.isArray(net.edges) && net.groups.length >= 1);
+    assert.equal(net.totalNodes, net.nodes.length);
+  } finally { env.cleanup(); }
+});
+
+test("graph suggest scopes path autocomplete to allowlisted workspaces and dashboard script compiles", async () => {
+  const { graphQuery } = await import("./graph.js");
+  const env = withTempEnv();
+  try {
+    const wsRaw = path.join(env.tmp, "ws");
+    fs.mkdirSync(path.join(wsRaw, "alpha-app", ".git"), { recursive: true });
+    fs.mkdirSync(path.join(wsRaw, "beta-lib"), { recursive: true });
+    fs.mkdirSync(path.join(env.tmp, "secret-outside"), { recursive: true });
+    const ws = fs.realpathSync(wsRaw);
+    const appDir = path.join(ws, "alpha-app");
+    const otherDir = path.join(ws, "beta-lib");
+    const outsideDir = fs.realpathSync(path.join(env.tmp, "secret-outside"));
+    addPolicyRule(ws, false);
+
+    const all = await graphQuery({ action: "suggest", input: "" }, true);
+    assert.ok(all.suggestions.some(s => s.path === ws && s.kind === "workspace"));
+    assert.ok(all.suggestions.some(s => s.path === appDir && s.kind === "repo"));
+    assert.ok(!all.suggestions.some(s => s.path === outsideDir));
+
+    const pref = await graphQuery({ action: "suggest", input: path.join(ws, "al") }, true);
+    assert.ok(pref.suggestions.some(s => s.path === appDir && s.kind === "repo"));
+    assert.ok(!pref.suggestions.some(s => s.path === otherDir));
+
+    const blocked = await graphQuery({ action: "suggest", input: outsideDir + path.sep }, true);
+    assert.deepEqual(blocked.suggestions, []);
+
+    const html = renderConfigUiHtml("test");
+    assert.match(html, /\.graph-mode-switch\b/);
+    assert.match(html, /\.graph-suggest-menu\b/);
+    assert.match(html, /buildNetworkCanvas/);
+    const script = html.split("<script>")[1].split("</script>")[0];
+    assert.doesNotThrow(() => new Function(script));
   } finally { env.cleanup(); }
 });
 

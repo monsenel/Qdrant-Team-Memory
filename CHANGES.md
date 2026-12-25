@@ -2,6 +2,12 @@
 
 ## v0.3.0
 
+- **Code Graph interactive network view & Workspace Access path autocomplete (`packages/shared-core/graph.js`, `graph-panel.js`, `config-ui-html.js`):**
+  - Added an icon view switcher inside the Code Graph stage card to toggle in-place between the `Callers → Selected Symbol → Callees` flow view and an interactive zero-dependency HTML5 Canvas force-directed network graph (`action: "network"`).
+  - Implemented Barnes-Hut quadtree force layout with module-clustered coloring, screen-space node/edge scaling (sharp nodes and directional caller/callee arrowheads at up to 12× zoom), collision-avoiding labels, hover HUD, interactive cluster legend chips, node drag/pan/zoom/fit/fullscreen controls, equal-height `Matches` sidebar alignment, and refined dark scrollbars.
+  - Added allowlist-scoped path autocomplete (`action: "suggest"`) to the Code Graph repository path input, suggesting recent graphed repos, Workspace Access roots, and subdirectories with keyboard navigation (`↑`/`↓`, `Tab` drill-down, `Enter`, `Esc`) while strictly hiding paths outside `allow.txt`.
+  - Added automated tests for `action: "network"`, `action: "suggest"` allowlist enforcement, and inline dashboard script compilation.
+
 - **Local JS/TS call graph & dashboard graph view:** Added shared `graph.js`, `graph-worker.js`, and `graph-panel.js` modules, checkout isolation and caches, runtime reporting, graph routing/sharing groups, and tests covering graph routing, sharing groups, and checkout isolation.
 - **Unified DeepSeek Harness dashboard:** DSH now serves and embeds the shared dashboard at `/api/dshqdrant-teammemory/ui` (with parameterized `API_BASE`, query-param initial tab, and session pinning) so the in-app **Team Memory** panel stays in sync with **Overview**, **Activity**, **Code Graph**, **Sharing details**, and **Settings → Running plugins**, while preserving the native header savings pill and per-session composer rules dock.
 - **Configurable rules & session overrides:** Added global and per-session configurable rules, API, and Web UI; wired hooks, MCP tools, OpenCode/DSH plugins, dashboard panel, and configure tools to session rules; scoped dashboard settings and session overrides by harness; documented rules and RTK controls.
