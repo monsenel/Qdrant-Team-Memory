@@ -1,7 +1,8 @@
 import { savingsHome, sessionPicker } from "./savings-home.js";
 import { graphPanel } from "./graph-panel.js";
-export function renderConfigUiHtml(title = "agyqdrant-teamMemory") {
+export function renderConfigUiHtml(title = "agyqdrant-teamMemory", options = {}) {
   const safeTitle = String(title || "qdrant-teamMemory").replace(/[<>&"]/g, "");
+  const safeApiBase = String(options?.apiBase || "/api").trim().replace(/\/+$/, "") || "/api";
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -421,6 +422,7 @@ export function renderConfigUiHtml(title = "agyqdrant-teamMemory") {
   <div id="panel"></div>
 </div>
 <script>
+const API_BASE = ${JSON.stringify(safeApiBase)};
 let state = {
   overview: null,
   telemetry: null,
@@ -428,6 +430,7 @@ let state = {
   tab: 'home',
   selectedPlatform: '',
   selectedSession: '',
+  pinnedSession: '',
   latest: false,
   configHarness: '',
   evFilter: 'all',
@@ -451,12 +454,12 @@ function fmtTok(n) {
 }
 
 async function api(path, opts = {}) {
-  const init = { method: opts.method || 'GET', headers: {} };
+  const init = { method: opts.method || 'GET', credentials: 'same-origin', headers: {} };
   if (opts.body !== undefined) {
     init.body = JSON.stringify(opts.body);
     init.headers['content-type'] = 'application/json';
   }
-  const r = await fetch('/api' + path, init);
+  const r = await fetch(API_BASE + path, init);
   const txt = await r.text();
   let d = null;
   try { d = txt ? JSON.parse(txt) : null; } catch { d = { raw: txt }; }
@@ -473,7 +476,7 @@ ${sessionPicker.toString()}
 ${savingsHome.toString()}
 ${graphPanel.toString()}
 function switchTab(t) {
-  if (t === 'graph' || location.hash === '#graph') history.replaceState(null, '', t === 'graph' ? '#graph' : location.pathname);
+  if (t === 'graph' || location.hash === '#graph') history.replaceState(null, '', t === 'graph' ? '#graph' : location.pathname + location.search);
   document.body.dataset.view = t;
   const headings = {
     live:['Activity','See which tools ran and what they returned.'],
@@ -507,17 +510,19 @@ async function refreshAll(silent = false) {
   try {
     const requestedLatest = state.latest;
     const requestedPlatform = state.selectedPlatform;
+    const requestedPinned = state.pinnedSession;
     const params = new URLSearchParams();
     if (requestedPlatform) params.set('platform', requestedPlatform);
-    if (requestedPlatform && requestedLatest) params.set('latest', '1');
+    if (requestedPinned) params.set('session_id', requestedPinned);
+    else if (requestedPlatform && requestedLatest) params.set('latest', '1');
     const q = params.size ? '?' + params : '';
     const [ov, tel] = await Promise.all([
       silent && state.tab === 'home' && state.overview ? state.overview : api('/overview'),
       api('/telemetry' + q)
     ]);
-    if (requestedLatest !== state.latest || requestedPlatform !== state.selectedPlatform) return;
+    if (requestedLatest !== state.latest || requestedPlatform !== state.selectedPlatform || requestedPinned !== state.pinnedSession) return;
     const knownSessions = ov.knownSessions || [];
-    const selectedKey = requestedPlatform && requestedLatest ? tel.currentSession?.key || '' : '';
+    const selectedKey = requestedPinned || (requestedPlatform && requestedLatest ? tel.currentSession?.key || '' : '');
     if (selectedKey !== state.selectedSession) state.selectedEvent = null;
     state.selectedSession = selectedKey;
     const knownHasPlat = knownSessions.some(s => s.platform === requestedPlatform);
@@ -1056,11 +1061,13 @@ async function resetSessionOverrides(sessionKey) {
 }
 
 function selectPlatform(platform = '') {
+  state.pinnedSession = '';
   state.selectedPlatform = platform;
   selectSession(platform ? 'latest' : '');
 }
 
 function selectSession(key) {
+  state.pinnedSession = '';
   state.latest = !!state.selectedPlatform && key === 'latest';
   state.selectedSession = '';
   state.selectedEvent = null;
@@ -1239,8 +1246,16 @@ async function unloadVram() {
 }
 
 toggleAuto();
-if (location.hash === '#graph') switchTab('graph');
-refreshAll();
+const _q = new URLSearchParams(location.search);
+const _initSession = (_q.get('session') || '').trim();
+if (_initSession) state.pinnedSession = _initSession;
+const _initTab = location.hash === '#graph' ? 'graph' : (_q.get('tab') || '').trim();
+if (['live', 'graph', 'repos', 'memories', 'allowlist', 'config'].includes(_initTab)) {
+  switchTab(_initTab);
+  if (_initTab !== 'live') refreshAll();
+} else {
+  refreshAll();
+}
 </script>
 </body>
 </html>
