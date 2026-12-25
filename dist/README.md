@@ -50,6 +50,18 @@ bash install.sh
 
 The ZIP contains the same plugin files. Reopen ZCode after installation. [ZCode setup and uninstall guide](../packages/zcodeqdrant-teamMemory/README.md)
 
+## T3 Code
+
+Download `t3codeqdrant-teamMemory-0.3.0.tar.gz` and run:
+
+```sh
+tar -xzf t3codeqdrant-teamMemory-0.3.0.tar.gz
+cd t3codeqdrant-teamMemory
+bash install.sh
+```
+
+The ZIP contains the same plugin files. Restart T3 Code after installation. [T3 Code setup and uninstall guide](../packages/t3codeqdrant-teamMemory/README.md)
+
 ## DeepSeek Harness
 
 Download `dshqdrant-teamMemory-0.3.0.tgz` and run:

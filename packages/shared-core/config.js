@@ -5,7 +5,7 @@ import path from "node:path";
 export const IGNORE_MARKER = ".team-memory-ignore";
 export const SESSION_OVERRIDE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 export const ACTIVE_SESSION_TOUCH_MS = 30 * 1000;
-export const HARNESS_PLATFORMS = ["antigravity", "codex", "opencode", "zcode", "dsh"];
+export const HARNESS_PLATFORMS = ["antigravity", "codex", "opencode", "zcode", "t3code", "dsh"];
 
 export const DEFAULT_CONFIG = {
   qdrantUrl: "http://127.0.0.1:6333",
@@ -452,7 +452,7 @@ export function getActiveSessionsPath() {
   return path.join(getCacheDir(), "active-sessions.json");
 }
 
-const KNOWN_PLATFORMS = new Set(["antigravity", "codex", "opencode", "zcode", "dsh", "unknown"]);
+const KNOWN_PLATFORMS = new Set(["antigravity", "codex", "opencode", "zcode", "t3code", "dsh", "unknown"]);
 
 export function sanitizeSessionId(sessionId) {
   return String(sessionId || "").replace(/[^a-zA-Z0-9._-]/g, "_");

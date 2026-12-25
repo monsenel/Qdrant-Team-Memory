@@ -26,12 +26,12 @@ export function savingsHome(tel, state, esc, fmtNum) {
     other: ["Other savings","Additional savings recorded by Team Memory.", "#abb5c6","M4 12h16M12 4v16"]
   };
   const rows = (tel.savingsBreakdown || []).filter(r => r.tokens > 0).sort((a,b)=>b.tokens-a.tokens);
-  const platforms = {codex:"Codex",opencode:"OpenCode",antigravity:"Antigravity",dsh:"DeepSeek",zcode:"ZCode"};
+  const platforms = {codex:"Codex",opencode:"OpenCode",antigravity:"Antigravity",dsh:"DeepSeek",zcode:"ZCode",t3code:"T3 Code"};
   const options = (tel.platforms || []).filter(p=>p.platform && p.platform!=="unknown").map(p =>
     `<option value="${esc(p.platform)}" ${state.selectedPlatform===p.platform?'selected':''}>${esc(platforms[p.platform] || p.platform)}</option>`).join("");
   const reused = sum.crossPlatformMemories;
   const groups = sum.memoryPlatformGroups || [];
-  const colors = {codex:"#74daca",antigravity:"#ac95ff",opencode:"#88baff",zcode:"#efaccc",dsh:"#7e9fff"};
+  const colors = {codex:"#74daca",antigravity:"#ac95ff",opencode:"#88baff",zcode:"#efaccc",t3code:"#fbbf24",dsh:"#7e9fff"};
   const countLabel = (n, singular, plural) => fmtNum(n) + " " + (n === 1 ? singular : plural);
   const scope = state.selectedPlatform ? (platforms[state.selectedPlatform] || state.selectedPlatform) +
     (state.latest ? " · Latest session" : " · All sessions") : "All platforms";

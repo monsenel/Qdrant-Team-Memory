@@ -91,6 +91,7 @@ Choose the plugin for your assistant. The Bash installers copy plugin files into
 | **Antigravity** | [Release archive](dist/README.md) | `bash packages/agyqdrant-teamMemory/install.sh` | [README](packages/agyqdrant-teamMemory/README.md) · [EN](packages/agyqdrant-teamMemory/INSTALL_EN.md) · [FA](packages/agyqdrant-teamMemory/INSTALL_FA.md) |
 | **OpenCode** | [Release archive](dist/README.md) | `bash packages/opencodeqdrant-teamMemory/install.sh` | [README](packages/opencodeqdrant-teamMemory/README.md) |
 | **ZCode** | [Release archive](dist/README.md) | `bash packages/zcodeqdrant-teamMemory/install.sh` | [README](packages/zcodeqdrant-teamMemory/README.md) |
+| **T3 Code** | [Release archive](dist/README.md) | `bash packages/t3codeqdrant-teamMemory/install.sh` | [README](packages/t3codeqdrant-teamMemory/README.md) |
 | **DeepSeek Harness** | [npm](https://www.npmjs.com/package/dshqdrant-teammemory) or [Release `.tgz`](dist/README.md) | `node scripts/sync-and-pack.mjs` (see guide) | [README](packages/dshqdrant-teamMemory/README.md) · [EN](packages/dshqdrant-teamMemory/INSTALL_EN.md) · [FA](packages/dshqdrant-teamMemory/INSTALL_FA.md) |
 
 **Codex Marketplace** (install directly from GitHub):

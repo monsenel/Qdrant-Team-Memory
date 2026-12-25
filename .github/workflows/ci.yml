@@ -29,7 +29,7 @@ jobs:
         run: |
           node scripts/sync-and-pack.mjs --archives
           (cd dist && sha256sum -c SHA256SUMS)
-          for name in agyqdrant-teamMemory codexqdrant-teamMemory opencodeqdrant-teamMemory zcodeqdrant-teamMemory dshqdrant-teamMemory; do
+          for name in agyqdrant-teamMemory codexqdrant-teamMemory opencodeqdrant-teamMemory zcodeqdrant-teamMemory t3codeqdrant-teamMemory dshqdrant-teamMemory; do
             ls -la dist/"$name"-*.zip
           done
           ls -la dist/dshqdrant-teamMemory-*.tgz

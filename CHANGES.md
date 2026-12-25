@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **T3 Code harness package (`packages/t3codeqdrant-teamMemory/`):**
+  - Added self-contained `t3codeqdrant-teamMemory` package with MCP stdio server (`bin/mcp-server.mjs`, `bin/mcp-server.sh`, `bin/config-ui.mjs`, `bin/bg-index.mjs`), `explore`/`handoff`/`configure` skills, `rules/AGENTS.md`, `install.sh`, and `uninstall.sh`.
+  - Installer backs up `~/.t3/userdata/settings.json` and registers `mcpServers["t3codeqdrant-teammemory"]` using T3 Code's native stdio transport schema (`enabled: true`, `transport: { type: "stdio", command, args: [], env: [] }`), installs skills to `~/.t3/skills/`, and links/enables `agyqdrant-teamMemory` inside any T3 Code Antigravity provider profiles (`~/.t3/userdata/providers/antigravity/*/config/`) when present.
+  - Added `t3code` platform support and amber badge styling across `packages/shared-core/` (`config.js`, `telemetry.js`, `savings-home.js`, `config-ui-html.js`), `scripts/sync-and-pack.mjs`, CI/release workflows, docs, and `tests/suite.test.mjs`.
+
 - **ZCode & OpenCode hook/installer parity (`packages/zcodeqdrant-teamMemory/`, `packages/opencodeqdrant-teamMemory/`):**
   - Updated ZCode `scripts/session_start.mjs` to pass `isGraphRuntimeReady()` into `formatSessionBrief` and record `contextBytes` in telemetry so ZCode sessions advertise `Graph: ready (JS/TS)` when the local graph runtime is available.
   - Added `bashReadGuard` (duplicate and large unbounded shell file-dump protection) and embedded `bin/tm-compress.mjs` fallback command rewriting (`chooseCommandRewrite`) to ZCode `scripts/pre_tool_use.mjs`, plus `rawTokensEst` and `contextBytes` telemetry fields.

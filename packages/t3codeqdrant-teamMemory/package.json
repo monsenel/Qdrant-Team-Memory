@@ -1,0 +1,11 @@
+{
+  "name": "t3codeqdrant-teammemory",
+  "version": "0.3.0",
+  "private": true,
+  "type": "module",
+  "description": "Self-contained Qdrant-backed persistent team memory, semantic symbol search, local JS/TS call graph, and Live Session dashboard for T3 Code.",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "license": "SEE LICENSE IN LICENSE"
+}

@@ -13,6 +13,7 @@ const AGY_ROOT = path.join(ROOT, "packages", "agyqdrant-teamMemory");
 const CODEX_ROOT = path.join(ROOT, "packages", "codexqdrant-teamMemory");
 const OPENCODE_ROOT = path.join(ROOT, "packages", "opencodeqdrant-teamMemory");
 const ZCODE_ROOT = path.join(ROOT, "packages", "zcodeqdrant-teamMemory");
+const T3CODE_ROOT = path.join(ROOT, "packages", "t3codeqdrant-teamMemory");
 const DSH_SRC = path.join(ROOT, "packages", "dshqdrant-teamMemory");
 
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), "coderag-suite-"));
@@ -1760,6 +1761,93 @@ describe("Hooks, Telemetry, MCP & DSH Plugin", () => {
     assert.equal(afterUninst.mcp, undefined);
     assert.equal(afterUninst.hooks, undefined);
     assert.equal(fs.readFileSync(path.join(fakeZcode, "AGENTS.md"), "utf8").trim(), "# Existing ZCode Rules");
+  });
+
+  it("supports T3 Code MCP, install/uninstall, Antigravity profile hook link, and dashboard t3code badge", async () => {
+    const { renderConfigUiHtml } = await import(path.join(AGY_ROOT, "core", "config-ui-html.js"));
+    const html = renderConfigUiHtml("test-ui");
+    assert.match(html, /\.pbadge\.t3code\b/);
+    assert.match(html, /T3 Code/);
+
+    // 1. T3 Code MCP server responds to initialize + tools/list (8 tools including explore_code)
+    const req1 = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" });
+    const req2 = JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" });
+    const t3Mcp = spawnSync(process.execPath, [path.join(T3CODE_ROOT, "bin", "mcp-server.mjs")], {
+      input: `${req1}\n${req2}\n`,
+      encoding: "utf8",
+      env: { ...process.env, T3CODE_TM_NO_UI_SERVER: "1", QDRANT_TEAM_MEMORY_CONFIG_DIR: CFG_DIR, QDRANT_TEAM_MEMORY_CACHE_DIR: CACHE_DIR },
+    });
+    assert.equal(t3Mcp.status, 0, t3Mcp.stderr);
+    const msgs = t3Mcp.stdout.trim().split("\n").map((l) => JSON.parse(l));
+    assert.equal(msgs[0].result.serverInfo.name, "t3codeqdrant-teammemory");
+    assert.equal(msgs[1].result.tools.length, 8);
+    assert.ok(msgs[1].result.tools.some((t) => t.name === "explore_code"));
+
+    // 2. T3 Code install.sh & uninstall.sh preserve existing settings.json, use exact T3 transport schema,
+    //    install/clean skills, and link/unlink agyqdrant-teamMemory in T3 Antigravity profiles
+    const fakeT3 = path.join(TMP, "fake-t3-home");
+    const fakeUserdata = path.join(fakeT3, "userdata");
+    const fakeAgyProfileCfg = path.join(fakeUserdata, "providers", "antigravity", "hash123", "config");
+    const fakeAgyPlugins = path.join(TMP, "fake-agy-plugins");
+    fs.mkdirSync(fakeAgyProfileCfg, { recursive: true });
+    fs.mkdirSync(path.join(fakeAgyPlugins, "agyqdrant-teamMemory"), { recursive: true });
+    fs.writeFileSync(
+      path.join(fakeUserdata, "settings.json"),
+      JSON.stringify({
+        idleCompaction: "onReturn",
+        providerInstances: { antigravity: { driver: "antigravity", enabled: true } },
+        mcpServers: { existing: { enabled: true, transport: { type: "stdio", command: "echo", args: [], env: [] } } },
+      }, null, 2) + "\n",
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(fakeAgyProfileCfg, "config.json"),
+      JSON.stringify({ plugins: { swarm: { enabled: true } } }, null, 2) + "\n",
+      "utf8"
+    );
+
+    const inst = spawnSync("bash", [path.join(T3CODE_ROOT, "install.sh")], {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        T3CODE_HOME: fakeT3,
+        ANTIGRAVITY_PLUGINS_DIR: fakeAgyPlugins,
+        QDRANT_TEAM_MEMORY_CONFIG_DIR: CFG_DIR,
+        QDRANT_TEAM_MEMORY_CACHE_DIR: CACHE_DIR,
+      },
+    });
+    assert.equal(inst.status, 0, inst.stderr);
+    assert.ok(fs.existsSync(path.join(fakeT3, "skills", "qdrant-team-memory-explore", "SKILL.md")));
+    const afterInst = JSON.parse(fs.readFileSync(path.join(fakeUserdata, "settings.json"), "utf8"));
+    assert.equal(afterInst.idleCompaction, "onReturn");
+    assert.equal(afterInst.providerInstances.antigravity.enabled, true);
+    assert.equal(afterInst.mcpServers.existing.enabled, true);
+    assert.equal(afterInst.mcpServers["t3codeqdrant-teammemory"].enabled, true);
+    assert.equal(afterInst.mcpServers["t3codeqdrant-teammemory"].transport.type, "stdio");
+    assert.match(afterInst.mcpServers["t3codeqdrant-teammemory"].transport.command, /mcp-server\.sh$/);
+    assert.deepEqual(afterInst.mcpServers["t3codeqdrant-teammemory"].transport.args, []);
+    assert.deepEqual(afterInst.mcpServers["t3codeqdrant-teammemory"].transport.env, []);
+
+    const agyLink = path.join(fakeAgyProfileCfg, "plugins", "agyqdrant-teamMemory");
+    assert.ok(fs.lstatSync(agyLink).isSymbolicLink());
+    const profAfterInst = JSON.parse(fs.readFileSync(path.join(fakeAgyProfileCfg, "config.json"), "utf8"));
+    assert.equal(profAfterInst.plugins.swarm.enabled, true);
+    assert.equal(profAfterInst.plugins["agyqdrant-teamMemory"].enabled, true);
+
+    const uninst = spawnSync("bash", [path.join(fakeT3, "qdrant-team-memory", "uninstall.sh")], {
+      encoding: "utf8",
+      env: { ...process.env, T3CODE_HOME: fakeT3 },
+    });
+    assert.equal(uninst.status, 0, uninst.stderr);
+    assert.equal(fs.existsSync(path.join(fakeT3, "skills", "qdrant-team-memory-explore")), false);
+    const afterUninst = JSON.parse(fs.readFileSync(path.join(fakeUserdata, "settings.json"), "utf8"));
+    assert.equal(afterUninst.idleCompaction, "onReturn");
+    assert.equal(afterUninst.mcpServers.existing.enabled, true);
+    assert.equal(afterUninst.mcpServers["t3codeqdrant-teammemory"], undefined);
+    assert.equal(fs.existsSync(agyLink), false);
+    const profAfterUninst = JSON.parse(fs.readFileSync(path.join(fakeAgyProfileCfg, "config.json"), "utf8"));
+    assert.equal(profAfterUninst.plugins.swarm.enabled, true);
+    assert.equal(profAfterUninst.plugins["agyqdrant-teamMemory"], undefined);
   });
 
   it("enforces per-session configurable rules and RTK toggles in OpenCode, DSH, and ZCode", async () => {
